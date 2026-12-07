@@ -1,0 +1,9 @@
+{
+  "_comment": "Copy to cases.local.json (git-ignored) and point at your own boards. Paths are relative to this file or absolute.",
+  "dsn_prep": "../../easyeda-all-in-one-mcp/pcb-flow/dsn_prep.py",
+  "fixtures": "fixtures",
+  "cases": [
+    {"name": "board-a", "source": "path/to/pcb_work", "passes": 30, "timeout_s": 300},
+    {"name": "board-b", "source": "path/to/other/pcb_work", "planes": "solid", "params": {"scoring.via_costs": 50}}
+  ]
+}

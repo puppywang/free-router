@@ -1,4 +1,4 @@
-"""Command line: `free-router analyze ...` / `free-router diff ...`."""
+"""Command line: `free-router analyze ...` / `free-router diff ...` / `free-router bench ...`."""
 from __future__ import annotations
 
 import argparse
@@ -83,6 +83,51 @@ def cmd_diff(a) -> int:
     return 0
 
 
+def _kv(items):
+    out = {}
+    for s in items or []:
+        k, _, v = s.partition("=")
+        if not k or not _:
+            raise SystemExit(f"error: expected key=value, got {s!r}")
+        out[k.strip()] = v.strip()
+    return out
+
+
+def cmd_bench(a) -> int:
+    from . import bench
+    if a.bench_cmd == "compare":
+        before, after = bench.read_results(a.before), bench.read_results(a.after)
+        print(bench.summary_md(after, before))
+        return 0
+    cfg = bench.load_cases(a.cases)
+    only = set(a.only) if a.only else None
+    if a.bench_cmd == "freeze":
+        for r in bench.freeze(cfg, only, a.force):
+            print(f"{r['name']}: {r['status']}" + (f" -> {r['dir']}" if r.get("dir") else ""))
+        return 0
+    opts = {k: v for k, v in {"planes": a.planes, "passes": a.passes, "timeout_s": a.timeout,
+                              "optimize": a.optimize or None, "params": _kv(a.set) or None}.items() if v is not None}
+    out = a.out or os.path.join("runs", "bench-" + time.strftime("%Y%m%d-%H%M%S"))
+
+    def progress(r):
+        if "error" in r:
+            print(f"  {r['name']}: ERROR {r['error']}", flush=True)
+        else:
+            f = bench.flat(r)
+            print(f"  {r['name']}: score {r['score']}  gate {'ok' if r['gate'] else 'FAIL'}  unrouted {f['unrouted']}  "
+                  f"vias {f['vias_signal']}+{f['vias_plane_fanout']}  {f['total_mm']} mm  {f['seconds']} s", flush=True)
+
+    print(f"bench -> {out}", flush=True)
+    doc = bench.run(cfg, out, only, opts, a.jobs, progress)
+    base = bench.read_results(a.baseline) if a.baseline else None
+    md = bench.summary_md(doc, base)
+    with open(os.path.join(out, "summary.md"), "w", encoding="utf-8") as f:
+        f.write(md)
+    print()
+    print(md)
+    return 0 if doc["total"]["errors"] == 0 else 1
+
+
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -116,6 +161,31 @@ def main(argv=None) -> int:
     df.add_argument("after")
     df.add_argument("--json", action="store_true")
     df.set_defaults(fn=cmd_diff)
+
+    bn = sub.add_parser("bench", help="route a fixed set of boards headless and score the results")
+    bsub = bn.add_subparsers(dest="bench_cmd", required=True)
+    for name, hlp in (("freeze", "copy each case's live inputs into the fixtures dir"),
+                      ("run", "prepare, route and score every case")):
+        p = bsub.add_parser(name, help=hlp)
+        p.add_argument("--cases", default=os.path.join("bench", "cases.local.json"))
+        p.add_argument("--only", nargs="+", help="case names")
+        if name == "freeze":
+            p.add_argument("--force", action="store_true", help="refresh fixtures that already exist")
+        else:
+            p.add_argument("--out", help="output dir (default runs/bench-<timestamp>)")
+            p.add_argument("--baseline", help="earlier bench output dir to compare against")
+            p.add_argument("--planes", choices=("solid", "shared", "off"), help="override dsn_planes for every case")
+            p.add_argument("--passes", type=int)
+            p.add_argument("--timeout", type=int, help="seconds per case (router budget is 5 s less)")
+            p.add_argument("--optimize", action="store_true", help="run Freerouting's optimizer (slow)")
+            p.add_argument("--set", action="append", metavar="KEY=VALUE",
+                           help="Freerouting router setting, passed as --router.KEY=VALUE (e.g. scoring.via_costs=30)")
+            p.add_argument("--jobs", type=int, default=1, help="cases routed in parallel")
+        p.set_defaults(fn=cmd_bench)
+    p = bsub.add_parser("compare", help="compare two bench outputs")
+    p.add_argument("before")
+    p.add_argument("after")
+    p.set_defaults(fn=cmd_bench)
 
     a = ap.parse_args(argv)
     return a.fn(a)

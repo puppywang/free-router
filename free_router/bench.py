@@ -1,0 +1,409 @@
+"""Routing-quality benchmark: route a fixed set of boards headless, read the sessions back, score them.
+
+    free-router bench freeze --cases bench/cases.local.json      # copy each case's inputs into bench/fixtures/<name>/
+    free-router bench run    --cases bench/cases.local.json --out runs/bench-x [--baseline runs/bench-y]
+    free-router bench compare runs/bench-y runs/bench-x
+
+A case is a frozen pcb-flow snapshot: floorplan.json, board.json, route_raw.dsn (as exported by the editor), and
+optionally sch.json. Each run prepares the DSN with the MCP's dsn_prep.py (net rules, planes), routes it with the
+Freerouting 2.6 native CLI under a hard time limit, and analyses the session with free-router.
+
+Board data stays out of the repository: the cases file and the fixtures are local (see .gitignore).
+"""
+from __future__ import annotations
+
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from .analyze import analyze
+from .io_easyeda import load_board
+from .semantic import diffpair_analysis
+
+MIL2MM = 0.0254
+
+ROUTER_VERSION = "2.6.0"
+FIXTURE_FILES = {  # fixture name -> candidate paths inside a pcb_work dir
+    "floorplan.json": ("floorplan.json",),
+    "board.json": ("work/board.json", "board.json"),
+    "route_raw.dsn": ("work/route_raw.dsn", "route_raw.dsn"),
+    "sch.json": ("work/sch.json", "sch.json", "work/sch_geometry.json"),
+}
+REQUIRED = ("floorplan.json", "board.json", "route_raw.dsn")
+
+# Score v1: lower is better. Gate items dominate; the rest are rough exchange rates between metrics
+# (1 signal via ~ 20 mm of trace ~ 5 mm of plane-net trace). Recalibrate once editor DRC results are in.
+WEIGHTS = {
+    "unrouted": 200.0,             # per connection left open (router report or our connectivity, whichever is worse)
+    "new_violations": 100.0,       # per clearance violation the router introduced
+    "timed_out": 50.0,             # router hit the time limit
+    "vias_signal": 1.0,
+    "vias_plane_fanout": 0.25,
+    "total_mm": 0.05,
+    "plane_net_trace_mm": 0.2,     # GND / power routed as long traces although the net has a plane
+    "plane_layer_signal_mm": 0.2,  # signal traces on an inner plane layer (cut the plane)
+    "detour_p90": 20.0,            # per unit of p90 detour ratio above 1
+    "diff_skew_over_mm": 5.0,      # per mm of skew above the pair's budget
+    "diff_via_mismatch": 5.0,      # per via of P/N via-count difference
+    "diff_uncoupled": 10.0,        # per pair: (1 - coupled fraction)
+}
+
+
+# ---------------------------------------------------------------------------------------------- cases / fixtures
+
+def load_cases(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    base = os.path.dirname(os.path.abspath(path))
+    cfg["_base"] = base
+    cfg["fixtures"] = os.path.normpath(os.path.join(base, cfg.get("fixtures", "fixtures")))
+    names = [c["name"] for c in cfg.get("cases", [])]
+    if len(set(names)) != len(names):
+        raise ValueError(f"duplicate case names in {path}")
+    return cfg
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def freeze(cfg: dict, only=None, force=False) -> list:
+    """Copy each case's inputs from its live pcb_work dir into <fixtures>/<name>/ with a meta.json."""
+    out = []
+    for case in cfg["cases"]:
+        if only and case["name"] not in only:
+            continue
+        src = case["source"]
+        dst = os.path.join(cfg["fixtures"], case["name"])
+        if os.path.isdir(dst) and not force:
+            out.append({"name": case["name"], "status": "exists (use --force to refresh)", "dir": dst})
+            continue
+        found = {}
+        for name, cands in FIXTURE_FILES.items():
+            p = next((os.path.join(src, c) for c in cands if os.path.isfile(os.path.join(src, c))), None)
+            if p:
+                found[name] = p
+        missing = [n for n in REQUIRED if n not in found]
+        if missing:
+            out.append({"name": case["name"], "status": f"missing {missing} in {src}"})
+            continue
+        os.makedirs(dst, exist_ok=True)
+        meta = {"source": src, "frozen": time.strftime("%Y-%m-%dT%H:%M:%S"), "files": {}}
+        for name, p in found.items():
+            shutil.copy2(p, os.path.join(dst, name))
+            meta["files"][name] = {"from": p, "mtime": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(os.path.getmtime(p))),
+                                   "sha256": _sha(p)}
+        # board.json and the DSN come from separate exports; a large gap means they may disagree
+        gap = abs(os.path.getmtime(found["board.json"]) - os.path.getmtime(found["route_raw.dsn"])) / 60
+        meta["board_dsn_gap_min"] = round(gap, 1)
+        with open(os.path.join(dst, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        st = "frozen" + (f" (warning: board.json and route_raw.dsn exported {gap:.0f} min apart)" if gap > 10 else "")
+        out.append({"name": case["name"], "status": st, "dir": dst, "files": sorted(found)})
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- router
+
+def find_router() -> str:
+    p = os.environ.get("FREEROUTING_CLI")
+    if p:
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"FREEROUTING_CLI={p} does not exist")
+        return p
+    roots = [os.environ.get("EASYEDA_MCP_ROUTERS")]
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append(os.path.join(os.environ["LOCALAPPDATA"], "easyeda-mcp", "routers"))
+    roots.append(os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "easyeda-mcp", "routers"))
+    exe = "freerouting-cli" + (".exe" if os.name == "nt" else "")
+    for r in filter(None, roots):
+        hits = sorted(glob.glob(os.path.join(r, f"freerouting-{ROUTER_VERSION}", "**", exe), recursive=True))
+        if hits:
+            return hits[0]
+    raise FileNotFoundError(f"Freerouting {ROUTER_VERSION} CLI not found: run the MCP tool pcb_flow_router_setup "
+                            "or set FREEROUTING_CLI")
+
+
+def _hms(s):
+    s = int(s)
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _kill_tree(proc):
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def router_args(exe, dsn, ses, passes, timeout_s, optimize=False, params=None) -> list:
+    budget = max(10, int(timeout_s) - 5)
+    args = [exe, "-de", dsn, "-do", ses, f"--router.autorouter.max_passes={passes}", f"--router.job_timeout={_hms(budget)}"]
+    if not optimize:
+        args.append("--router.optimizer.enabled=false")
+    args += ["--router.optimizer.max_threads=16", "--gui.enabled=false",
+             "--usage_and_diagnostic_data.disable_analytics=true", "--profile.allow_telemetry=false"]
+    for k, v in sorted((params or {}).items()):
+        args.append(f"--router.{k}={v}")
+    return args
+
+
+def run_router(args, log_path, timeout_s) -> dict:
+    """Run the router with a hard limit (its own budget + 30 s); on overrun kill it with its children."""
+    env = {**os.environ, "FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS": "true"}
+    kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    t0 = time.time()
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+        proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, **kw)
+        killed = False
+        try:
+            proc.wait(timeout=timeout_s + 30)
+        except subprocess.TimeoutExpired:
+            killed = True
+            _kill_tree(proc)
+    secs = time.time() - t0
+    with open(log_path, encoding="utf-8", errors="replace") as f:
+        txt = f.read()
+    pre = int((re.search(r"Board has (\d+) pre-existing clearance", txt) or [0, 0])[1])
+    m = (re.findall(r"incomplete connections: (\d+), clearance violations: (\d+)", txt)
+         or re.findall(r"\((\d+) unrouted and (\d+) violations\)", txt))
+    inc, vio = (int(m[-1][0]), int(m[-1][1])) if m else (None, None)
+    return {"exit": proc.returncode, "killed": killed, "seconds": round(secs, 1),
+            # the router stops itself at its budget (timeout_s - 5) and writes its best result
+            "timed_out": killed or secs >= max(10, int(timeout_s) - 5) - 1,
+            "incomplete": inc, "violations": None if vio is None else vio - pre, "pre_existing_violations": pre}
+
+
+# ---------------------------------------------------------------------------------------------- metrics
+
+def _inner(layer: str) -> bool:
+    return not re.match(r"(?i)^(top|bottom)", layer)
+
+
+def session_metrics(fixture: str, ses: str, dsn: str) -> dict:
+    """Quality metrics of a routed session, from free-router's own reading of the copper."""
+    sch = os.path.join(fixture, "sch.json")
+    board = load_board(os.path.join(fixture, "board.json"), ses, os.path.join(fixture, "floorplan.json"), dsn,
+                       sch if os.path.isfile(sch) else None)
+    rep = analyze(board, {"engine": "proxy", "whatif": False, "plane_trace_min_mm": 0.0})
+    r = rep["metrics"]["routing"] or {}
+    plane_net_mm = sum(sum(i["detail"]["trace_mm_by_layer"].values()) for i in rep["issues"] if i["kind"] == "plane_net_traces")
+    plane_layers = {l for ls in board.planes.values() for l in ls if _inner(l)}
+    plane_sig_mm = sum(s.length for s in board.segs if s.layer in plane_layers and not board.is_plane_net(s.net)) * MIL2MM
+    pairs = []
+    for d in diffpair_analysis(board):
+        if d["multidrop"] or "skew" not in d:
+            continue
+        pairs.append({"p": d["p"], "n": d["n"], "skew_mm": round(d["skew"] * MIL2MM, 2), "budget_mm": d["max_skew_mm"],
+                      "vias_p": d["vias_p"], "vias_n": d["vias_n"], "coupling": round(d["coupling"], 2)})
+    return {
+        "unrouted": r.get("unrouted"), "dangling": r.get("dangling"),
+        "vias_signal": r.get("vias_signal"), "vias_plane_fanout": r.get("vias_plane_fanout"),
+        "vias_stitch": r.get("vias_stitch"), "total_mm": r.get("total_mm"),
+        "per_layer_mm": r.get("per_layer_mm"),
+        "plane_net_trace_mm": round(plane_net_mm, 1), "plane_layer_signal_mm": round(plane_sig_mm, 1),
+        "detour_p50": r.get("detour_p50"), "detour_p90": r.get("detour_p90"),
+        "diff_pairs": pairs,
+        "issues": len(rep["issues"]), "severity": round(sum(i["severity"] for i in rep["issues"]), 2),
+    }
+
+
+def score(router: dict, m: dict) -> dict:
+    """Weighted score (lower is better) with its parts, and the pass/fail gate."""
+    W = WEIGHTS
+    unrouted = max(router.get("incomplete") or 0, m.get("unrouted") or 0)
+    parts = {
+        "unrouted": W["unrouted"] * unrouted,
+        "new_violations": W["new_violations"] * max(0, router.get("violations") or 0),
+        "timed_out": W["timed_out"] * bool(router.get("timed_out")),
+        "vias_signal": W["vias_signal"] * (m.get("vias_signal") or 0),
+        "vias_plane_fanout": W["vias_plane_fanout"] * (m.get("vias_plane_fanout") or 0),
+        "total_mm": W["total_mm"] * (m.get("total_mm") or 0),
+        "plane_net_trace_mm": W["plane_net_trace_mm"] * m.get("plane_net_trace_mm", 0),
+        "plane_layer_signal_mm": W["plane_layer_signal_mm"] * m.get("plane_layer_signal_mm", 0),
+        "detour_p90": W["detour_p90"] * max(0.0, (m.get("detour_p90") or 1.0) - 1.0),
+        "diff": sum(W["diff_skew_over_mm"] * max(0.0, p["skew_mm"] - p["budget_mm"])
+                    + W["diff_via_mismatch"] * abs(p["vias_p"] - p["vias_n"])
+                    + W["diff_uncoupled"] * (1 - p["coupling"]) for p in m.get("diff_pairs", [])),
+    }
+    gate = unrouted == 0 and (router.get("violations") or 0) <= 0 and router.get("incomplete") is not None
+    return {"score": round(sum(parts.values()), 1), "parts": {k: round(v, 1) for k, v in parts.items()}, "gate": gate}
+
+
+# ---------------------------------------------------------------------------------------------- run
+
+def prepare_dsn(cfg, fixture, dst, planes=None) -> dict:
+    """route_raw.dsn -> routable DSN via the MCP's dsn_prep.py (net rules, planes, NPTH clearance)."""
+    prep = cfg.get("dsn_prep") or os.environ.get("EASYEDA_DSN_PREP")
+    if not prep:
+        raise FileNotFoundError("set \"dsn_prep\" in the cases file (easyeda-all-in-one-mcp/pcb-flow/dsn_prep.py)")
+    prep = os.path.normpath(os.path.join(cfg["_base"], prep))
+    args = [sys.executable, "-I", prep, os.path.join(fixture, "route_raw.dsn"), dst, os.path.join(fixture, "floorplan.json")]
+    if planes:
+        args.append(planes)
+    p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError(f"dsn_prep failed: {(p.stderr or p.stdout)[-1500:]}")
+    return {"log": p.stdout.strip()}
+
+
+def run_case(cfg, case, out_dir, opts, exe) -> dict:
+    name = case["name"]
+    fixture = os.path.join(cfg["fixtures"], name)
+    d = os.path.join(out_dir, name)
+    os.makedirs(d, exist_ok=True)
+    res = {"name": name}
+    try:
+        if not os.path.isdir(fixture):
+            raise FileNotFoundError(f"no fixture {fixture}: run `free-router bench freeze` first")
+        planes = opts.get("planes") or case.get("planes")
+        passes = opts.get("passes") or case.get("passes", 30)
+        timeout_s = opts.get("timeout_s") or case.get("timeout_s", 300)
+        params = {**case.get("params", {}), **(opts.get("params") or {})}
+        dsn, ses = os.path.join(d, "route.dsn"), os.path.join(d, "route.ses")
+        for p in (dsn, ses):
+            if os.path.exists(p):
+                os.remove(p)
+        res["prep"] = prepare_dsn(cfg, fixture, dsn, planes)
+        args = router_args(exe, dsn, ses, passes, timeout_s, opts.get("optimize", False), params)
+        res["settings"] = {"planes": planes or "(floorplan)", "passes": passes, "timeout_s": timeout_s,
+                           "optimize": bool(opts.get("optimize")), "params": params}
+        res["router"] = run_router(args, os.path.join(d, "router.log"), timeout_s)
+        if not os.path.isfile(ses):
+            raise RuntimeError(f"router wrote no session (exit {res['router']['exit']}), see {os.path.join(d, 'router.log')}")
+        res["metrics"] = session_metrics(fixture, ses, dsn)
+        res.update(score(res["router"], res["metrics"]))
+    except Exception as e:  # one broken case must not sink the run
+        res["error"] = f"{type(e).__name__}: {e}"
+        res["gate"] = False
+    with open(os.path.join(d, "result.json"), "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False, indent=2)
+    return res
+
+
+def run(cfg, out_dir, only=None, opts=None, jobs=1, progress=None) -> dict:
+    opts = opts or {}
+    exe = find_router()
+    cases = [c for c in cfg["cases"] if not only or c["name"] in only]
+    os.makedirs(out_dir, exist_ok=True)
+    lock = threading.Lock()
+
+    def one(c):
+        r = run_case(cfg, c, out_dir, opts, exe)
+        if progress:
+            with lock:
+                progress(r)
+        return r
+
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+        results = list(ex.map(one, cases))
+    doc = {"meta": {"tool": "free-router bench", "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "router": {"exe": os.path.basename(exe), "version": ROUTER_VERSION}, "options": opts,
+                    "weights": WEIGHTS, "seconds": round(time.time() - t0, 1)},
+           "cases": results,
+           "total": {"score": round(sum(r.get("score", 0) for r in results), 1),
+                     "gate": all(r.get("gate") for r in results),
+                     "errors": sum(1 for r in results if "error" in r)}}
+    with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+    return doc
+
+
+# ---------------------------------------------------------------------------------------------- reporting
+
+COLS = [  # (key, header, lower is better?)
+    ("score", "综合分", True), ("unrouted", "未布通", True), ("new_violations", "新增违规", True),
+    ("vias_signal", "信号过孔", True), ("vias_plane_fanout", "平面扇出过孔", True), ("total_mm", "总线长 mm", True),
+    ("plane_net_trace_mm", "平面网络走线 mm", True), ("plane_layer_signal_mm", "平面层信号线 mm", True),
+    ("detour_p90", "绕行 p90", True), ("diff_worst_skew_mm", "差分最大长度差 mm", True), ("seconds", "耗时 s", True),
+]
+
+
+def flat(r: dict) -> dict:
+    """One row of comparable numbers for a case result."""
+    if "error" in r:
+        return {}
+    m, rt = r["metrics"], r["router"]
+    return {"score": r["score"], "unrouted": max(rt.get("incomplete") or 0, m.get("unrouted") or 0),
+            "new_violations": rt.get("violations"), "vias_signal": m["vias_signal"],
+            "vias_plane_fanout": m["vias_plane_fanout"], "total_mm": m["total_mm"],
+            "plane_net_trace_mm": m["plane_net_trace_mm"], "plane_layer_signal_mm": m["plane_layer_signal_mm"],
+            "detour_p90": m["detour_p90"],
+            "diff_worst_skew_mm": max((p["skew_mm"] for p in m["diff_pairs"]), default=None),
+            "seconds": rt["seconds"]}
+
+
+def _fmt(v):
+    if v is None:
+        return "—"
+    if isinstance(v, float):
+        return f"{v:.1f}" if abs(v) >= 10 else f"{v:.2f}"
+    return str(v)
+
+
+def summary_md(doc: dict, baseline: dict | None = None) -> str:
+    base = {c["name"]: c for c in (baseline or {}).get("cases", [])}
+    o = doc["meta"]["options"]
+    lines = [f"# 布线评测 {doc['meta']['created']}", "",
+             f"Freerouting {doc['meta']['router']['version']}；选项：{json.dumps(o, ensure_ascii=False) if o else '各板默认'}；"
+             f"总耗时 {doc['meta']['seconds']} s。", "",
+             f"**合计综合分 {doc['total']['score']}**（越低越好），门槛 {'全部通过' if doc['total']['gate'] else '**未通过**'}"
+             + (f"，{doc['total']['errors']} 块板出错" if doc["total"]["errors"] else "") + "。", ""]
+    if baseline:
+        lines += [f"对比基线：{baseline['meta']['created']}，合计综合分 {baseline['total']['score']} → {doc['total']['score']}"
+                  f"（{doc['total']['score'] - baseline['total']['score']:+.1f}）。格内为「本次（变化）」，变差的项加粗。", ""]
+    lines += ["| 板 | 门槛 | " + " | ".join(h for _, h, _ in COLS) + " |", "|---|---|" + "---|" * len(COLS)]
+    for r in doc["cases"]:
+        if "error" in r:
+            lines.append(f"| {r['name']} | 出错 | {r['error'][:120]} |" + " |" * (len(COLS) - 1))
+            continue
+        cur, prev = flat(r), flat(base.get(r["name"], {})) if r["name"] in base else {}
+        cells = []
+        for k, _, lower in COLS:
+            v, b = cur.get(k), prev.get(k)
+            s = _fmt(v)
+            if b is not None and v is not None and k != "seconds":
+                dv = v - b
+                if abs(dv) > 1e-9:
+                    worse = dv > 0 if lower else dv < 0
+                    s = f"{s} ({dv:+.1f})" if isinstance(dv, float) else f"{s} ({dv:+d})"
+                    s = f"**{s}**" if worse else s
+            cells.append(s)
+        lines.append(f"| {r['name']} | {'通过' if r['gate'] else '**未通过**'} | " + " | ".join(cells) + " |")
+    lines += ["", "说明：综合分权重见 results.json 的 `meta.weights`；未布通取布线器报告和 free-router 连通性分析中较大的一个；"
+              "新增违规已扣除布线前就存在的违规。"]
+    pairs = [(r["name"], p) for r in doc["cases"] if "metrics" in r for p in r["metrics"]["diff_pairs"]]
+    if pairs:
+        lines += ["", "## 差分对", "", "| 板 | 对 | 长度差 mm（预算） | P/N 过孔 | 耦合比例 |", "|---|---|---|---|---|"]
+        for n, p in pairs:
+            lines.append(f"| {n} | {p['p']} / {p['n']} | {p['skew_mm']}（{p['budget_mm']}） | {p['vias_p']} / {p['vias_n']} | {p['coupling']:.0%} |")
+    return "\n".join(lines) + "\n"
+
+
+def read_results(path: str) -> dict:
+    p = os.path.join(path, "results.json") if os.path.isdir(path) else path
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)

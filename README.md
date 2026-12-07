@@ -200,6 +200,43 @@ FREE_ROUTER_NATIVE=0 free-router ...   # 临时禁用原生内核，走纯 Pytho
 
 原生与纯 Python 的报告除 `native` 标记和耗时外逐字相同。500 网络的板子上约 75% 的时间在 C 的 A* 里（约 3500 次搜索，每次 0.3 ms）。再往下需要换算法，见「已知局限」。
 
+## 布线评测（bench）
+
+用一组固定的板子衡量「布线效果」，用来判断改动是变好还是变差。整体路线见 [docs/roadmap.md](docs/roadmap.md)。每块板的流程：
+
+1. 用 MCP 的 `dsn_prep.py` 从 `route_raw.dsn` 生成 DSN，写入网络规则和平面。
+2. 用 Freerouting 2.6 原生 CLI 布线。默认不开优化器，结果是确定的。
+3. 直接读 SES 做布后分析并打分。
+
+全程不需要编辑器。
+
+```powershell
+copy bench\cases.example.json bench\cases.local.json   # 填入自己的板子（pcb_work 目录）和 dsn_prep.py 路径
+free-router bench freeze                                # 把各板输入冻结到 bench/fixtures/<name>/
+free-router bench run --jobs 3 --out runs/bench-a       # 布线并打分，写 results.json 和 summary.md
+free-router bench run --set scoring.via_costs=200 --baseline runs/bench-a --out runs/bench-b
+free-router bench compare runs/bench-a runs/bench-b
+```
+
+- `bench/cases.local.json` 和 `bench/fixtures/` 都含板子数据，已被 `.gitignore` 忽略。
+- Freerouting 从 `FREEROUTING_CLI` 或 MCP 的安装目录（`pcb_flow_router_setup`）查找。
+- 每块板都有硬超时，超时后连同子进程一起结束。
+- `--set KEY=VALUE` 原样传给 Freerouting，作为 `--router.KEY=VALUE`。可调的项见 `%APPDATA%\freerouting\freerouting.json` 的 `router` 部分，例如：
+  - `scoring.via_costs`、`scoring.plane_via_costs`、`scoring.start_ripup_costs`；
+  - `scoring.default_preferred_direction_trace_cost`、`scoring.default_undesired_direction_trace_cost`。
+- `--planes` 临时覆盖各板的 `dsn_planes`，`--optimize` 打开优化器（很慢）。
+
+指标：
+
+- **门槛**：未布通为 0，且没有新增间距违规。未布通取布线器报告和 free-router 连通性分析中较大的一个。
+- **主要指标**：
+  - 信号过孔数、平面扇出过孔数、总线长；
+  - 平面网络走线长度：电源/地在信号层上的长线，不算扇出短线；
+  - 平面层上的信号线长度；
+  - 绕行比 p90；
+  - 差分对：长度差、P/N 过孔数、耦合比例。
+- **综合分**：越低越好，权重在 `bench.WEIGHTS`。综合分只用来排序，比较时看逐项变化；`summary.md` 里变差的项加粗。
+
 ## 已知局限
 
 - 全局布线是格子级估计，不保证详细布线可通；狭窄区域以 `congestion`（`source: global`）的形式提示，阈值默认是利用率 0.9。

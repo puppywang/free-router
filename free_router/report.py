@@ -1,0 +1,204 @@
+"""Report writers: full JSON, compact agent summary (Markdown), and run-to-run diff."""
+from __future__ import annotations
+
+import json
+import os
+
+import numpy as np
+
+MIL2MM = 0.0254
+
+
+def _clean(o):
+    if isinstance(o, dict):
+        return {k: _clean(v) for k, v in o.items() if not k.startswith("_")}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    if isinstance(o, (np.floating,)):
+        return float(o)
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (set, frozenset)):
+        return sorted(o)
+    return o
+
+
+def issue_key(i: dict) -> str:
+    """Stable identity of an issue across runs (ids are re-numbered every run)."""
+    k = i["kind"]
+    d = i.get("detail", {})
+    if k in ("decap_loop", "pin_escape"):
+        return f"{k}:{d.get('part')}" + (f":{d['side']}" if d.get("side") else "")
+    if k == "crossing" and d.get("bundle"):
+        return f"{k}:{'-'.join(d['bundle'])}"
+    if k == "congestion":
+        top = sorted(b["ref"] for b in i.get("blame", [])[:2])
+        return f"{k}:{d.get('source')}:{'+'.join(top)}"
+    if i.get("nets"):
+        return f"{k}:{'+'.join(sorted(i['nets'])[:3])}"
+    return f"{k}:{'+'.join(sorted(b['ref'] for b in i.get('blame', [])[:2]))}"
+
+
+def to_json(report: dict) -> dict:
+    out = _clean(report)
+    for i in out["issues"]:
+        i["key"] = issue_key(i)
+    return out
+
+
+def write_report(report: dict, out_dir: str, top: int = 12) -> dict:
+    os.makedirs(out_dir, exist_ok=True)
+    data = to_json(report)
+    paths = {"json": os.path.join(out_dir, "report.json"), "summary": os.path.join(out_dir, "summary.md")}
+    with open(paths["json"], "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    with open(paths["summary"], "w", encoding="utf-8") as f:
+        f.write(summary_md(data, top))
+    return paths
+
+
+def _fmt_gain(g: dict) -> str:
+    if not g:
+        return ""
+    parts = []
+    if g.get("crossings"):
+        parts.append(f"crossings {g['crossings']:+d}" if isinstance(g["crossings"], int) else f"crossings {g['crossings']:+g}")
+    if g.get("mst_mm") and abs(g["mst_mm"]) >= 0.5:
+        parts.append(f"wire {g['mst_mm']:+.1f} mm")
+    if g.get("rudy_overflow") and abs(g["rudy_overflow"]) >= 0.01:
+        parts.append(f"overflow {g['rudy_overflow']:+.2f}")
+    return ", ".join(parts) or "neutral"
+
+
+def _fmt_sugg(s: dict) -> str:
+    a = s.get("action")
+    if a in ("move", "move_rotate"):
+        txt = f"{a} {s['ref']} → ({s['x']}, {s['y']}) rot {s['rot']}"
+        extra = []
+        if "dist_after_mm" in s:
+            extra.append(f"dist {s.get('dist_before_mm', '?')}→{s['dist_after_mm']} mm")
+        extra.append(_fmt_gain(s.get("gain", {})))
+        if not s.get("legal", True):
+            extra.append(f"BLOCKED by {s.get('blocked_by')}")
+        return txt + " [" + "; ".join(e for e in extra if e) + "]"
+    if a == "make_room":
+        return f"make room for {s['ref']} near {s['near_pin']} (no legal spot now)"
+    if a == "delete_copper":
+        return f"delete stray {s['net']} copper in {s['rect']}"
+    return json.dumps(s, ensure_ascii=False)
+
+
+def summary_md(d: dict, top: int = 12) -> str:
+    m = d["metrics"]
+    p, r, s = m["placement"], m.get("routing"), m["semantic"]
+    L = ["# free-router analysis", ""]
+    L.append(f"units: mil, origin board centre, y up · layers {', '.join(d['meta']['board']['layers'])} · "
+             f"planes {d['meta']['board']['planes']} · fixed {', '.join(d['meta']['board']['fixed']) or '-'}")
+    L.append("")
+    L.append("## Metrics")
+    L.append(f"- placement: {p['components']} parts, {p['routing_nets']} routed nets, air-wire crossings **{p['crossings']}**, "
+             f"MST {p['mst_mm']} mm, RUDY peak {p['rudy_peak']} / overflow {p['rudy_overflow']}")
+    if r:
+        L.append(f"- routing: {r['total_mm']} mm, **{r['vias']} vias**, unrouted **{r['unrouted']}**, dangling {r['dangling']}, "
+                 f"detour p50/p90 {r['detour_p50']}/{r['detour_p90']}, copper util peak {r['routed_peak']}")
+    L.append(f"- decaps: {s.get('decaps_far', 0)}/{s.get('decaps', 0)} beyond limit, median {s.get('decap_dist_p50_mm')} mm, "
+             f"max {s.get('decap_dist_max_mm')} mm · crystal max {s.get('crystal_dist_max_mm')} mm · "
+             f"diff pairs {s.get('diff_pairs')}, worst skew {s.get('diff_worst_skew_mm')} mm")
+    L.append("")
+    by_kind = {}
+    for i in d["issues"]:
+        by_kind[i["kind"]] = by_kind.get(i["kind"], 0) + 1
+    L.append("## Issues (" + ", ".join(f"{k} {v}" for k, v in by_kind.items()) + ")")
+    L.append("")
+    for i in d["issues"][:top]:
+        L.append(f"### {i['id']} {i['kind']} · severity {i['severity']}")
+        if i.get("region"):
+            L.append(f"- region {i['region']}")
+        if i.get("nets"):
+            L.append(f"- nets: {', '.join(i['nets'][:8])}" + (" …" if len(i["nets"]) > 8 else ""))
+        det = {k: v for k, v in i.get("detail", {}).items()
+               if k not in ("problems", "isolated_pads", "related_parts", "load_caps_dist_mm")}
+        if i.get("detail", {}).get("problems"):
+            L.append(f"- problems: {'; '.join(i['detail']['problems'])}")
+        if det:
+            L.append("- detail: " + ", ".join(f"{k}={v}" for k, v in det.items() if v is not None))
+        bl = i.get("blame", [])[:5]
+        if bl:
+            L.append("- blame: " + "; ".join(f"{b['ref']}{' (fixed)' if b.get('fixed') else ''} {b['score']}: {b['why']}"
+                                            for b in bl))
+        for sg in i.get("suggestions", [])[:6]:
+            L.append(f"  - {_fmt_sugg(sg)}")
+        L.append("")
+    if len(d["issues"]) > top:
+        L.append(f"… {len(d['issues']) - top} more issues in report.json")
+        L.append("")
+    rules = d.get("rules_proposed", [])
+    if rules:
+        L.append(f"## Proposed rules ({len(rules)})")
+        groups = {}
+        for ru in rules:
+            groups.setdefault(ru["type"], []).append(ru)
+        for t, rs in groups.items():
+            if t == "near":
+                L.append(f"- near ({len(rs)}): " + ", ".join(f"{x['ref']}→{x['pin']}≤{x['max_mil']:g}" for x in rs[:20])
+                         + (" …" if len(rs) > 20 else ""))
+            elif t == "orient":
+                L.append("- orient: " + ", ".join(f"{x['ref']}={x['allowed']}" for x in rs))
+            elif t == "keepout":
+                L.append("- keepout: " + "; ".join(f"{x['except_nets_of']} band {x['rect']}" for x in rs))
+            elif t == "reserve_channel":
+                L.append("- reserve_channel: " + "; ".join(f"{x['region']} ≥{x['min_width_mil']} mil ({len(x['nets'])} nets)" for x in rs))
+            elif t == "diff_pair":
+                L.append("- diff_pair: " + ", ".join(f"{x['p']}/{x['n']}" for x in rs))
+            else:
+                L.append(f"- {t}: {len(rs)}")
+        L.append("")
+    return "\n".join(L)
+
+
+# --------------------------------------------------------------------------- diff
+def diff_reports(a: dict, b: dict) -> dict:
+    """a = previous run, b = current run (both report.json dicts)."""
+    def flat(m, prefix=""):
+        out = {}
+        for k, v in (m or {}).items():
+            if isinstance(v, dict):
+                out.update(flat(v, f"{prefix}{k}."))
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[f"{prefix}{k}"] = v
+        return out
+
+    fa, fb = flat(a["metrics"]), flat(b["metrics"])
+    metrics = {k: {"before": fa.get(k), "after": fb.get(k),
+                   "delta": round(fb[k] - fa[k], 3) if k in fa and k in fb else None}
+               for k in sorted(set(fa) | set(fb)) if fa.get(k) != fb.get(k)}
+    ka = {i.get("key") or issue_key(i): i for i in a["issues"]}
+    kb = {i.get("key") or issue_key(i): i for i in b["issues"]}
+    resolved = [{"key": k, "was": ka[k]["id"], "severity": ka[k]["severity"]} for k in ka if k not in kb]
+    new = [{"key": k, "id": kb[k]["id"], "severity": kb[k]["severity"]} for k in kb if k not in ka]
+    changed = []
+    for k in ka.keys() & kb.keys():
+        ds = round(kb[k]["severity"] - ka[k]["severity"], 3)
+        if abs(ds) >= 0.02:
+            changed.append({"key": k, "id": kb[k]["id"], "before": ka[k]["severity"], "after": kb[k]["severity"], "delta": ds})
+    changed.sort(key=lambda c: c["delta"])
+    sev = lambda d: round(sum(i["severity"] for i in d["issues"]), 3)
+    return {"metrics": metrics, "resolved": resolved, "new": new, "changed": changed,
+            "total_severity": {"before": sev(a), "after": sev(b), "delta": round(sev(b) - sev(a), 3)}}
+
+
+def diff_md(dd: dict) -> str:
+    L = ["# free-router diff", ""]
+    t = dd["total_severity"]
+    L.append(f"total severity {t['before']} → {t['after']} ({t['delta']:+})")
+    L.append("")
+    L.append("## Metrics changed")
+    for k, v in dd["metrics"].items():
+        dl = f" ({v['delta']:+g})" if v["delta"] is not None else ""
+        L.append(f"- {k}: {v['before']} → {v['after']}{dl}")
+    for name in ("resolved", "new", "changed"):
+        L.append("")
+        L.append(f"## {name} ({len(dd[name])})")
+        for x in dd[name]:
+            L.append("- " + ", ".join(f"{k}={v}" for k, v in x.items()))
+    return "\n".join(L) + "\n"

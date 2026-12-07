@@ -1,7 +1,7 @@
 """Proxy what-if evaluator: score a set of placement moves without detailed routing.
 
-Proxy = air-wire crossings + MST wire length + RUDY overflow (+ decap distance for caps).
-P2 will replace/augment this with a real global router; the interface stays the same.
+Proxy = air-wire crossings + MST wire length + RUDY overflow (+ decap distance for caps). The analyser
+screens candidates with this and then verifies the best ones by incremental global routing (groute.py).
 """
 from __future__ import annotations
 
@@ -34,5 +34,12 @@ def evaluate(board: Board, moves: list, grid: Grid, base: dict | None = None, **
 
 
 def improves(gain: dict, w_cross: float = 1.0, w_mm: float = 0.05, w_over: float = 2.0) -> float:
-    """Scalar improvement (positive = better)."""
+    """Scalar improvement (positive = better).
+
+    With global-route verification (gr_* keys) the routed estimate dominates: overflow, then vias, then wire;
+    air-wire crossings keep a small weight as a tie-breaker for what the detailed router will face.
+    """
+    if "gr_overflow" in gain:
+        return -(3.0 * gain["gr_overflow"] + 1.0 * gain["gr_vias"] + w_mm * gain["gr_wire_mm"]
+                 + 0.2 * gain["crossings"] + 5.0 * gain["gr_failed"])
     return -(w_cross * gain["crossings"] + w_mm * gain["mst_mm"] + w_over * gain["rudy_overflow"])

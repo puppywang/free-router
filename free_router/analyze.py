@@ -1,7 +1,8 @@
-"""P1 analyser: turn a placed (optionally routed) board into metrics + attributed, actionable issues.
+"""Analyser: turn a placed (optionally routed) board into metrics + attributed, actionable issues.
 
 Every issue carries: where (region), what nets, who is to blame (components + why), suggested moves whose
-proxy gain was actually evaluated (what-if), and optional persistent placement rules for the agent.
+gain was actually evaluated (what-if: proxy screen, then incremental global routing), and optional persistent
+placement rules for the agent.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from .congestion import Grid, hotspots, mst_edges, routed_map, routing_nets, rud
 from .copper import CopperGraph, connectivity_report, net_routed_length
 from .crossing import airwires, crossing_summary, crossings
 from .escape import escape_analysis, outward
+from .groute import GlobalRouter
 from .model import Board
 from .placement import find_legal_near, transformed, with_moves
 from .semantic import crystal_analysis, decap_analysis, decap_target, diffpair_analysis
@@ -38,6 +40,13 @@ DEFAULTS = {
     "diff_skew_mm": 1.0,
     "diff_coupling_min": 0.6,
     "whatif": True,
+    "engine": "global",       # "global" = global router for congestion / detours / what-if; "proxy" = RUDY only
+    "gr_wrong_way": 2.5,      # cost factor for wiring against a layer's preferred direction
+    "gr_via_cost": 4.0,       # via cost in gcell lengths
+    "gr_iters": 30,
+    "gr_util_thr": 0.9,       # global-route edge utilisation considered hot
+    "gr_verify_top": 2,       # proxy-screened candidates per part verified by global routing
+    "plane_trace_min_mm": 30.0,
 }
 
 
@@ -63,6 +72,7 @@ class Analyzer:
         self.rules: list = []
         self.timing: dict = {}
         self._base = None
+        self.gr = None
 
     # ------------------------------------------------------------------ helpers
     def _t(self, name, t0):
@@ -78,11 +88,33 @@ class Analyzer:
         return evaluate(self.b, moves, self.grid, self.base, rudy_thr=self.cfg["rudy_thr"],
                         plane_factor=self.cfg["plane_factor"])
 
+    def _verify(self, moves, ev):
+        """Upgrade a proxy evaluation with incremental global routing (if the global router ran)."""
+        if self.gr is None or not moves:
+            return ev
+        r = self.gr.evaluate_moves(with_moves(self.b, moves), [m["ref"] for m in moves])
+        return {**ev, "gain": {**ev["gain"], **r["gain"]}, "verified_by": "global_route"}
+
+    def _pick(self, cands):
+        """cands: [(proxy_score, comp, ev, extra)] -> best after global-route verification, or None."""
+        cands = sorted((c for c in cands if c[0] > 0.05), key=lambda c: -c[0])
+        if not cands:
+            return None
+        if self.gr is not None:
+            ver = []
+            for s, t, ev, x in cands[: self.cfg["gr_verify_top"]]:
+                ev2 = self._verify([{"ref": t.ref, "x": t.x, "y": t.y, "rot": t.rot}], ev)
+                ver.append((improves(ev2["gain"]), t, ev2, x))
+            cands = sorted((c for c in ver if c[0] > 0.05), key=lambda c: -c[0])
+            if not cands:
+                return None
+        return cands[0]
+
     def _move_dict(self, comp, why, ev, extra=None):
         d = {"action": "move" if comp.rot == self.b.comps[comp.ref].rot else "move_rotate", "ref": comp.ref,
              "x": round(comp.x, 1), "y": round(comp.y, 1), "rot": round(comp.rot, 1),
              "dx": round(comp.x - self.b.comps[comp.ref].x, 1), "dy": round(comp.y - self.b.comps[comp.ref].y, 1),
-             "why": why, "gain": ev["gain"], "legal": ev["legal"], "verified_by": "proxy"}
+             "why": why, "gain": ev["gain"], "legal": ev["legal"], "verified_by": ev.get("verified_by", "proxy")}
         if ev["blocked_by"]:
             d["blocked_by"] = ev["blocked_by"]
         if extra:
@@ -94,7 +126,7 @@ class Analyzer:
         if not self.cfg["whatif"] or not _movable(self.b, ref):
             return None
         c = self.b.comps[ref]
-        best = None
+        cands = []
         vx, vy = c.x - away_from[0], c.y - away_from[1]
         dirs = [(math.cos(a), math.sin(a)) for a in np.linspace(0, 2 * math.pi, 8, endpoint=False)]
         dirs.sort(key=lambda d: -(d[0] * vx + d[1] * vy))  # prefer "away"
@@ -102,11 +134,9 @@ class Analyzer:
             for k in steps:
                 t = transformed(c, c.x + dx * k * self.grid.cell, c.y + dy * k * self.grid.cell)
                 ev = self._eval([{"ref": ref, "x": t.x, "y": t.y}])
-                if not ev["legal"]:
-                    continue
-                s = improves(ev["gain"])
-                if s > 0.05 and (best is None or s > best[0]):
-                    best = (s, t, ev)
+                if ev["legal"]:
+                    cands.append((improves(ev["gain"]), t, ev, None))
+        best = self._pick(cands)
         if not best:
             return None
         return self._move_dict(best[1], "shift out of congested region", best[2])
@@ -115,7 +145,7 @@ class Analyzer:
         if not self.cfg["whatif"] or not _movable(self.b, ref):
             return None
         c = self.b.comps[ref]
-        best = None
+        cands = []
         for d in (90, 180, 270):
             r = (c.rot + d) % 360
             t = transformed(c, c.x, c.y, r)
@@ -126,9 +156,8 @@ class Analyzer:
                     continue
                 t = t2
                 ev = self._eval([{"ref": ref, "x": t.x, "y": t.y, "rot": r}])
-            s = improves(ev["gain"])
-            if s > 0.05 and (best is None or s > best[0]):
-                best = (s, t, ev, d)
+            cands.append((improves(ev["gain"]), t, ev, d))
+        best = self._pick(cands)
         if not best:
             return None
         return self._move_dict(best[1], f"rotate {best[3]}° (untwists air-wires)", best[2])
@@ -192,6 +221,19 @@ class Analyzer:
                       "rudy_overflow": total_overflow(rudy, cfg["rudy_thr"]), "rudy_peak": float(rudy.max())}
         self._t("placement_maps", t)
 
+        gr_util = None
+        if cfg["engine"] == "global":
+            t = time.time()
+            self.gr = GlobalRouter(b, cell=cfg["cell"], via_cost=cfg["gr_via_cost"], plane_factor=cfg["plane_factor"],
+                                   wrong_way=cfg["gr_wrong_way"], max_iters=cfg["gr_iters"])
+            gsum = self.gr.run()
+            nrep = self.gr.net_report()
+            gr_util, _ = self.gr.maps()
+            metrics["global_route"] = {**gsum, "util_peak": _r(gr_util.max(), 2),
+                                       "vias_by_net_top": sorted(((n, r["vias"]) for n, r in nrep.items() if r["vias"]),
+                                                                 key=lambda x: -x[1])[:8]}
+            self._t("global_route", t)
+
         graph = None
         routed_util = None
         if b.routed:
@@ -217,10 +259,13 @@ class Analyzer:
             }
             self._issues_connectivity(conn)
             self._issues_detour(detours["bad"])
+            self._issues_plane_traces()
             self._t("routing", t)
+        elif self.gr is not None:
+            self._issues_detour(self._gr_detours(), source="global")
 
         t = time.time()
-        self._issues_congestion(rudy, per_net, routed_util)
+        self._issues_congestion(rudy, per_net, routed_util, gr_util)
         self._t("congestion", t)
         t = time.time()
         self._issues_crossings(xpairs)
@@ -237,7 +282,7 @@ class Analyzer:
         self.issues.sort(key=lambda i: -i["severity"])
         counters = Counter()
         prefix = {"unrouted": "UR", "dangling_copper": "DC", "congestion": "CG", "crossing": "XB", "pin_escape": "PE",
-                  "decap_loop": "DL", "crystal": "XT", "diffpair": "DP", "detour": "DT"}
+                  "decap_loop": "DL", "crystal": "XT", "diffpair": "DP", "detour": "DT", "plane_net_traces": "PT"}
         for i in self.issues:
             p = prefix.get(i["kind"], "IS")
             counters[p] += 1
@@ -247,7 +292,7 @@ class Analyzer:
             r["issue"] = iss["id"] if iss else None
         self.timing["total"] = round(time.time() - t0, 3)
         return {
-            "meta": {"tool": "free-router", "version": __version__, "phase": "P1-analyzer",
+            "meta": {"tool": "free-router", "version": __version__, "phase": "P2-global-route",
                      "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "units": "mil (lengths in *_mm fields are mm)",
                      "inputs": {k: v for k, v in b.source.items() if k != "spec"}, "config": cfg,
                      "board": {"outline": _rect(b.outline), "layers": b.layers, "planes": b.planes,
@@ -256,7 +301,7 @@ class Analyzer:
             "metrics": metrics,
             "issues": self.issues,
             "rules_proposed": self.rules,
-            "_maps": {"rudy": rudy, "routed": routed_util, "grid": self.grid},
+            "_maps": {"rudy": rudy, "routed": routed_util, "global": gr_util, "grid": self.grid},
         }
 
     # ------------------------------------------------------------------ routing-based issues
@@ -291,7 +336,60 @@ class Analyzer:
         bad.sort(key=lambda r: -r["extra_mm"])
         return {"all": allr, "bad": bad}
 
-    def _issues_detour(self, bad):
+    def _gr_detours(self):
+        """Detours predicted by the global router (pre-route boards)."""
+        bad = []
+        for net, r in self.gr.net_report().items():
+            if r["ideal_mm"] <= 0:
+                continue
+            ratio = r["wire_mm"] / r["ideal_mm"]
+            extra = r["wire_mm"] - r["ideal_mm"]
+            if ratio >= self.cfg["detour_ratio"] and extra >= self.cfg["detour_min_mm"]:
+                bad.append({"net": net, "routed": r["wire_mm"] / MIL2MM, "mst": r["ideal_mm"] / MIL2MM,
+                            "ratio": ratio, "extra_mm": extra, "vias": r["vias"]})
+        bad.sort(key=lambda r: -r["extra_mm"])
+        return bad
+
+    def _issues_plane_traces(self):
+        """Plane nets (GND / power pours) carried as long traces on signal layers: usually the autorouter was not
+        told about the plane, so it burns routing space and vias on nets that should just drop a via to the pour."""
+        b = self.b
+        vias = defaultdict(list)
+        for v in b.vias:
+            vias[v.net].append((v.x, v.y))
+        per = defaultdict(lambda: {"long": Counter(), "stub": 0.0, "segs": [], "n": 0})
+        for s in b.segs:
+            if not b.is_plane_net(s.net) or s.layer in b.planes.get(s.net, []):
+                continue
+            d = per[s.net]
+            near_via = any(min(math.hypot(s.x1 - x, s.y1 - y), math.hypot(s.x2 - x, s.y2 - y)) < 12
+                           for x, y in vias[s.net])
+            if near_via and s.length < 80:
+                d["stub"] += s.length  # pad -> via fanout stub: that is the intended pattern
+                continue
+            d["long"][s.layer] += s.length
+            d["segs"].append(s)
+        for net, d in sorted(per.items(), key=lambda kv: -sum(kv[1]["long"].values())):
+            mm = sum(d["long"].values()) * MIL2MM
+            if mm < self.cfg["plane_trace_min_mm"]:
+                continue
+            xs = [v for s in d["segs"] for v in (s.x1, s.x2)]
+            ys = [v for s in d["segs"] for v in (s.y1, s.y2)]
+            layers = sorted(d["long"])
+            self.add("plane_net_traces", min(1.0, mm / 300.0), nets=[net],
+                     region=_rect((min(xs), min(ys), max(xs), max(ys))), blame=[],
+                     detail={"trace_mm_by_layer": {k: _r(v * MIL2MM) for k, v in sorted(d["long"].items())},
+                             "fanout_stub_mm": _r(d["stub"] * MIL2MM), "vias": len(vias[net]),
+                             "plane_layers": b.planes[net]},
+                     suggestions=[{"action": "routing_setup", "net": net,
+                                   "why": f"{net} has a pour on {', '.join(b.planes[net])} but {mm:.0f} mm of it is "
+                                          f"routed as traces on {', '.join(layers)}: declare the plane in the "
+                                          "autorouter input (DSN plane / power layer) or exclude the net and fan "
+                                          "out each SMD pad with a short stub + via to the pour"}])
+            self.rule(type="plane_fanout", net=net, layers=b.planes[net],
+                      why="connect by via to the pour, do not route as traces")
+
+    def _issues_detour(self, bad, source="routed"):
         nets = self.b.nets()
         for r in bad[:12]:
             pads = nets[r["net"]]
@@ -310,23 +408,32 @@ class Analyzer:
                 tx, ty = c.x + 0.5 * (cx - c.x), c.y + 0.5 * (cy - c.y)
                 t, _ = find_legal_near(self.b, c, tx, ty, [c.rot], step=20.0, radius=200.0)
                 if t is not None and self.cfg["whatif"]:
-                    ev = self._eval([{"ref": ref, "x": t.x, "y": t.y}])
-                    if improves(ev["gain"]) > 0:
-                        sugg.append(self._move_dict(t, f"pull toward partners on {r['net']}", ev))
+                    mv = [{"ref": ref, "x": t.x, "y": t.y}]
+                    ev = self._eval(mv)
+                    if improves(ev["gain"]) > 0 or self.gr is not None:
+                        ev = self._verify(mv, ev)
+                        if improves(ev["gain"]) > 0:
+                            sugg.append(self._move_dict(t, f"pull toward partners on {r['net']}", ev))
             sev = min(1.0, (r["ratio"] - 1) / 4 + r["extra_mm"] / 60)
-            self.add("detour", sev * 0.7, nets=[r["net"]], region=_rect((min(xs), min(ys), max(xs), max(ys))),
+            det = {"source": source, "routed_mm": _r(r["routed"] * MIL2MM), "ideal_mm": _r(r["mst"] * MIL2MM),
+                   "ratio": _r(r["ratio"], 2)}
+            if "vias" in r:
+                det["vias"] = r["vias"]
+            self.add("detour", sev * (0.7 if source == "routed" else 0.5), nets=[r["net"]],
+                     region=_rect((min(xs), min(ys), max(xs), max(ys))),
                      blame=[{"ref": c, "score": round(1 / len(comps), 3), "why": f"endpoint of {r['net']}"} for c in comps],
-                     detail={"routed_mm": _r(r["routed"] * MIL2MM), "ideal_mm": _r(r["mst"] * MIL2MM),
-                             "ratio": _r(r["ratio"], 2)},
-                     suggestions=sugg)
+                     detail=det, suggestions=sugg)
 
     # ------------------------------------------------------------------ congestion
-    def _issues_congestion(self, rudy, per_net, routed_util):
+    def _issues_congestion(self, rudy, per_net, routed_util, gr_util=None):
         cfg, b, g = self.cfg, self.b, self.grid
         sources = []
         if routed_util is not None:
             sources.append(("routed", routed_util, cfg["routed_thr"]))
-        sources.append(("rudy", rudy, cfg["rudy_thr"]))
+        if gr_util is not None and gr_util.shape == rudy.shape:
+            sources.append(("global", gr_util, cfg["gr_util_thr"]))
+        else:
+            sources.append(("rudy", rudy, cfg["rudy_thr"]))
         taken = []
         for src, util, thr in sources:
             for h in hotspots(util, g, thr)[: cfg["max_hotspots"]]:
@@ -346,6 +453,9 @@ class Analyzer:
                             if g.idx(s.x1 + tt * (s.x2 - s.x1), s.y1 + tt * (s.y2 - s.y1)) in cells:
                                 w[s.net] += s.length / n
                     vias = sum(1 for v in b.vias if g.idx(v.x, v.y) in cells)
+                elif src == "global":
+                    w = Counter(self.gr.nets_in_cells(cells))
+                    vias = None
                 else:
                     w = Counter({n: float(sum(m[c] for c in cells)) for n, m in per_net.items()})
                     w = Counter({k: v for k, v in w.items() if v > 1e-3})
@@ -433,7 +543,8 @@ class Analyzer:
                 t, _ = find_legal_near(self.b, c, tx, ty, [c.rot, (c.rot + 90) % 360], step=20.0, radius=240.0)
                 if t is None:
                     continue
-                ev = self._eval([{"ref": ref, "x": t.x, "y": t.y, "rot": t.rot}])
+                mv = [{"ref": ref, "x": t.x, "y": t.y, "rot": t.rot}]
+                ev = self._verify(mv, self._eval(mv))
                 sugg.append(self._move_dict(t, f"clear {e['ref']} {e['side']} escape band", ev))
             self.add("pin_escape", sev, region=_rect(band), nets=[],
                      blame=[{"ref": r, "score": round(1 / max(1, len(e["unrelated"])), 3), "fixed": self.b.comps[r].fixed,
@@ -483,13 +594,17 @@ class Analyzer:
                 if "comp" not in s:
                     final.append(s)
                     continue
-                ev = self._eval([{"ref": s["ref"], "x": s["comp"].x, "y": s["comp"].y, "rot": s["comp"].rot}]) \
-                    if cfg["whatif"] else {"gain": {}, "legal": True, "blocked_by": {}}
+                if cfg["whatif"]:
+                    mv = [{"ref": s["ref"], "x": s["comp"].x, "y": s["comp"].y, "rot": s["comp"].rot}]
+                    ev = self._verify(mv, self._eval(mv))
+                else:
+                    ev = {"gain": {}, "legal": True, "blocked_by": {}}
                 final.append(self._move_dict(s["comp"], f"place next to {s['extra']['near_pin']}", ev, s["extra"]))
             batch = None
             if moves and cfg["whatif"]:
-                ev = self._eval(moves)
-                batch = {"moves": len(moves), "gain": ev["gain"], "legal": ev["legal"]}
+                ev = self._verify(moves, self._eval(moves))
+                batch = {"moves": len(moves), "gain": ev["gain"], "legal": ev["legal"],
+                         "verified_by": ev.get("verified_by", "proxy")}
             excess = sum(r["excess"] for r in rows)
             self.add("decap_loop", min(1.0, excess / (cfg["decap_max"] * 6)), nets=sorted({r["net"] for r in rows}),
                      region=_rect(self.b.comps[ic].bbox),
@@ -527,7 +642,8 @@ class Analyzer:
                 tx, ty = mx + ox * (pw + 60 + half), my + oy * (pw + 60 + half)
                 t, _ = find_legal_near(self.b, c, tx, ty, [c.rot, (c.rot + 90) % 360], step=10.0, radius=250.0)
                 if t is not None:
-                    ev = self._eval([{"ref": xt, "x": t.x, "y": t.y, "rot": t.rot}])
+                    mv = [{"ref": xt, "x": t.x, "y": t.y, "rot": t.rot}]
+                    ev = self._verify(mv, self._eval(mv))
                     new_d = max(min(math.hypot(p.x - q.x, p.y - q.y) for p in t.pads if p.net == r["net"])
                                 for r in rows for q in [self.b.pad(r["ic_pin"])])
                     sugg.append(self._move_dict(t, f"crystal next to {', '.join(r['ic_pin'] for r in rows)}", ev,

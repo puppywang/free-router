@@ -4,7 +4,7 @@ PCB 布局与布线之间的「反馈层」。它分析一块已布局（可选�
 
 设计背景见 [docs/feedback-router-design.md](docs/feedback-router-design.md)，方案调研见 [docs/autorouting-alternatives-research.md](docs/autorouting-alternatives-research.md)。
 
-当前进度：**P1 分析器**。它不自己布线，只读取现有布局和布线结果（例如 Freerouting 导回后的铜皮）给出反馈。P2 会加入全局布线器，把 what-if 的代理评估升级为真实布线评估。
+当前进度：**P2 全局布线器**。分析器读取现有布局和布线结果（例如 Freerouting 导回后的铜皮），同时自己跑一遍多层全局布线（PathFinder 协商拥塞，整板亚秒级），用来估计拥塞、过孔和绕行，并对每条移动建议做增量重布验证。它不做详细布线，详细布线仍交给 Freerouting 等引擎。
 
 ## 安装与运行
 
@@ -15,6 +15,7 @@ pip install -e .                      # 或直接在仓库根目录 python -m fr
 free-router analyze --work <pcb-flow 工作目录> --out runs/r1
 free-router analyze --work <dir> --preroute --out runs/r0        # 只看布局，忽略已有走线
 free-router analyze --work <dir> --moves moves.json --out runs/r2 # 先离线应用 agent 的移动再分析
+free-router analyze --work <dir> --engine proxy --out runs/r3     # 不跑全局布线，只用 RUDY / 飞线代理（P1 行为）
 free-router diff runs/r1 runs/r2                                   # 两轮对比：指标变化、已解决、新增、加重
 python -m unittest discover -s tests                               # 测试
 ```
@@ -36,8 +37,8 @@ python -m unittest discover -s tests                               # 测试
 
 - `report.json`：完整结果，字段见下文
 - `summary.md`：给 agent 读的精简摘要，包括指标、top-N 问题、建议移动和规则汇总
-- `overlay.png`：拥塞热力图（有走线时用实际铜皮占用，否则用 RUDY 估计）叠加问题框和建议移动箭头，适合多模态复核
-- `rudy.png`：仅在已布线时生成，是不含走线的布局拥塞估计
+- `overlay.png`：拥塞热力图叠加问题框和建议移动箭头，适合多模态复核。热力图优先用实际铜皮占用，其次是全局布线利用率，最后是 RUDY 估计
+- `rudy.png`、`global.png`：仅在已布线时生成，分别是不含走线的 RUDY 估计和全局布线利用率
 
 `--json` 让命令行只输出一份 JSON 摘要，方便 MCP 工具解析。
 
@@ -48,6 +49,8 @@ python -m unittest discover -s tests                               # 测试
   "meta": {"units": "mil", "board": {"outline", "layers", "planes", "fixed"}, "config", "timing_s"},
   "metrics": {
     "placement": {"crossings", "mst_mm", "rudy_peak", "rudy_overflow", ...},
+    "global_route": {"wire_mm", "vias_signal", "vias_plane", "overflow", "overflow_fanout", "overflow_edges",
+                     "failed_nets", "util_peak", "vias_by_net_top", ...},   // engine=global 时才有
     "routing":   {"vias", "total_mm", "unrouted", "dangling", "detour_p50/p90", "routed_peak", ...} | null,
     "semantic":  {"decaps_far", "decap_dist_p50_mm", "crystal_dist_max_mm", "diff_worst_skew_mm", ...}
   },
@@ -57,11 +60,12 @@ python -m unittest discover -s tests                               # 测试
     "region": [x0, y0, x1, y1], "nets": [...],
     "blame": [{"ref", "score", "fixed"?, "why"}],
     "detail": {...},
-    "suggestions": [{"action": "move|move_rotate|make_room|delete_copper", "ref", "x", "y", "rot", "dx", "dy",
-                     "gain": {"crossings", "mst_mm", "rudy_overflow"},   // 负数 = 变好
-                     "legal": true, "blocked_by"?, "verified_by": "proxy", "why", ...}]
+    "suggestions": [{"action": "move|move_rotate|make_room|delete_copper|routing_setup", "ref", "x", "y", "rot", "dx", "dy",
+                     "gain": {"crossings", "mst_mm", "rudy_overflow",                     // 代理指标
+                              "gr_overflow", "gr_vias", "gr_wire_mm", "gr_failed"},       // 增量全局布线；负数 = 变好
+                     "legal": true, "blocked_by"?, "verified_by": "proxy|global_route", "why", ...}]
   }],
-  "rules_proposed": [{"type": "near|orient|keepout|reserve_channel|diff_pair", ..., "why", "issue": "DL1"}]
+  "rules_proposed": [{"type": "near|orient|keepout|reserve_channel|diff_pair|plane_fanout", ..., "why", "issue": "DL1"}]
 }
 ```
 
@@ -71,17 +75,23 @@ python -m unittest discover -s tests                               # 测试
 |---|---|---|
 | `unrouted` | 同一网络的焊盘没有连在一起，给出最近的缺口 | — |
 | `dangling_copper` | 不连任何焊盘的铜皮孤岛 | `delete_copper` |
-| `congestion` | 拥塞热点（实际铜皮占用或 RUDY 估计），按穿过的网络和区域内的器件归因 | 把责任器件移出热点；`reserve_channel` |
+| `congestion` | 拥塞热点，`detail.source` 为 `routed`（实际铜皮）、`global`（全局布线利用率）或 `rudy`（未跑全局布线时）；按穿过的网络和区域内的器件归因 | 把责任器件移出热点；`reserve_channel` |
 | `crossing` | 飞线交叉：两个器件之间的总线「拧麻花」，或某器件交叉特别多 | 旋转；`orient` |
 | `pin_escape` | 多脚器件某一侧的扇出带被无关器件占用 | 移出扇出带；`keepout` |
 | `decap_loop` | 退耦电容离对应电源脚太远（默认 > 3.05 mm），含铜皮路径长度和过孔数 | 贴脚的合法位置及旋转；`near` |
 | `crystal` | 晶振离 MCU 时钟脚太远，负载电容离晶振太远 | 移到时钟脚旁；`near` |
 | `diffpair` | 差分对长度差、耦合率、过孔不对称、同一器件上的对脚不相邻 | `diff_pair` |
-| `detour` | 实际走线长度远大于理想长度 | 把器件拉向连接对象 |
+| `detour` | 走线长度远大于理想长度；已布线时看实际铜皮（`source: routed`），未布线时看全局布线（`source: global`） | 把器件拉向连接对象 |
+| `plane_net_traces` | 有铺铜平面的网络（GND、电源）被布成长走线，通常是自动布线器不知道这个平面，白白占用布线空间和过孔 | `routing_setup`：在 DSN 声明平面，或排除该网络、焊盘短引线加过孔打到平面；`plane_fanout` |
 
 ### 建议是怎么验证的
 
-每条移动建议都先在副本上试做，用代理指标打分：飞线交叉数、最小生成树线长、RUDY 溢出。只保留合法（不与其他器件重叠、不超板框）且有改善的建议。退耦和晶振建议还会给出移动前后的距离。退耦建议是按顺序贪心生成的，同一组里的移动不会互相冲突；但不同问题之间的建议仍然可能抢同一个位置，`free-router diff` 和下一轮分析会暴露这种冲突。
+每条移动建议分两步验证：
+
+1. **代理粗筛**：在副本上试做，用飞线交叉数、最小生成树线长、RUDY 溢出打分，只保留合法（不与其他器件重叠、不超板框）且有改善的候选。
+2. **全局布线复核**：对每个器件得分最高的 `gr_verify_top` 个候选（默认 2 个），只重布受影响的网络，再让邻域协商几轮，得到 `gr_*` 收益（每次约 30–40 ms）。最终按溢出、过孔、线长的顺序重新打分，交叉数只作平手裁决。复核过的建议标记为 `verified_by: "global_route"`。
+
+退耦、晶振和扇出带建议由规则决定，不按收益筛选，但同样附上全局布线收益，方便 agent 权衡；退耦建议还会给出移动前后的距离。退耦建议是按顺序贪心生成的，同一组里的移动不会互相冲突；但不同问题之间的建议仍然可能抢同一个位置，`free-router diff` 和下一轮分析会暴露这种冲突。
 
 ## 迭代用法（agent 视角）
 
@@ -112,10 +122,36 @@ MCP 提供两个工具，会自动找到已用 `pip install -e .` 安装的 free
 - `rudy_thr` / `routed_thr`：拥塞热点阈值，默认都是 0.6
 - `plane_factor`：平面层的走线容量，相对一个空闲层，默认 0.35
 - `diff_skew_mm`：差分对长度差阈值，默认 1.0
+- `engine`：`global`（默认）或 `proxy`
+- `gr_util_thr`：全局布线利用率热点阈值，默认 0.9
+- `gr_via_cost` / `gr_wrong_way`：过孔代价（以格长计，默认 4）和逆首选方向走线的代价倍数（默认 2.5）
+- `gr_verify_top`：每个器件做全局布线复核的候选数，默认 2
+- `plane_trace_min_mm`：平面网络在非平面层上的走线超过多少毫米才报 `plane_net_traces`，默认 30
 
-## 已知局限（P1）
+## 全局布线器（P2）
 
-- what-if 用的是代理指标，不是真实布线。电源和地平面网络不计入线长与交叉，所以退耦移动的收益主要看移动前后的距离。
+`free_router/groute.py`，也可以单独调用：
+
+```python
+from free_router.io_easyeda import load_workdir
+from free_router.groute import GlobalRouter
+gr = GlobalRouter(load_workdir(work_dir))   # 只用布局：焊盘、网络、平面；已有走线不参与
+print(gr.run())            # wire_mm, vias_signal, vias_plane, overflow, overflow_fanout, failed_nets, ...
+gr.net_report()            # 每个网络：wire_mm, ideal_mm, detour, vias, overflow_edges
+gr.evaluate_moves(board_after, ["U4"])   # 增量重布，返回 gr_* 收益
+```
+
+- 网格：默认 50 mil 的 gcell × 全部铜层。边容量为格宽除以线距，焊盘占用的部分按 0.85 折减，平面层再乘 `plane_factor`。每个格子有过孔容量。平面网络的每个贴片焊盘预先占一个扇出过孔。
+- 布线：每个网络按 Prim 顺序用多源 A* 连成树，然后 PathFinder 协商拥塞：代价 =（基础 + 历史）×（1 + 当前惩罚 × 超限量），超限网络拆掉重布，直到无溢出或达到 `gr_iters` 轮。
+- 层方向：奇偶层交替首选水平、垂直方向，逆向走线乘 `gr_wrong_way`。没有这一项的话，全局布线里交叉不付代价，过孔会被严重低估。
+- 溢出分两类：`overflow` 是布线器本可以协商掉但没能解决的；`overflow_fanout` 是平面扇出过孔挤在同一格里放不下，属于焊盘密度或布局问题，不计入前者。
+- 它是估计：不做设计规则级的详细布线，线长按格子曼哈顿距离计。RC4 上的估计是 2489 mm、32 个信号过孔，实际 Freerouting 的信号走线长度与之接近；过孔更多的部分主要来自平面网络被当成信号布线（见 `plane_net_traces`）。
+
+## 已知局限
+
+- 全局布线是格子级估计，不保证详细布线可通；狭窄区域以 `congestion`（`source: global`）的形式提示，阈值默认是利用率 0.9。
+- 代理粗筛（每个器件约 20 次全图 RUDY 与交叉计算）是目前的主要耗时，RC4 完整分析约 10 s。
+- 电源和地平面网络不参与全局布线和交叉计算，所以退耦移动的收益主要看移动前后的距离。
 - 平面连接按「过孔或通孔落在该网络平面层上即视为连通」近似，不检查铺铜孤岛和热焊盘。
 - 多点网络（如 CAN 总线）的差分长度差按整棵树计算，严重度已降权。
 - 只读 EasyEDA Pro 的 pcb-flow 文件格式；KiCad 读取器留到后续。

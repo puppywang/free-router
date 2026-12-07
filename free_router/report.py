@@ -31,6 +31,8 @@ def issue_key(i: dict) -> str:
         return f"{k}:{d.get('part')}" + (f":{d['side']}" if d.get("side") else "")
     if k == "crossing" and d.get("bundle"):
         return f"{k}:{'-'.join(d['bundle'])}"
+    if k == "detour":
+        return f"{k}:{d.get('source', 'routed')}:{'+'.join(sorted(i.get('nets', []))[:3])}"
     if k == "congestion":
         top = sorted(b["ref"] for b in i.get("blame", [])[:2])
         return f"{k}:{d.get('source')}:{'+'.join(top)}"
@@ -66,7 +68,18 @@ def _fmt_gain(g: dict) -> str:
     if g.get("mst_mm") and abs(g["mst_mm"]) >= 0.5:
         parts.append(f"wire {g['mst_mm']:+.1f} mm")
     if g.get("rudy_overflow") and abs(g["rudy_overflow"]) >= 0.01:
-        parts.append(f"overflow {g['rudy_overflow']:+.2f}")
+        parts.append(f"rudy overflow {g['rudy_overflow']:+.2f}")
+    if "gr_overflow" in g:
+        gr = []
+        if abs(g["gr_overflow"]) >= 0.01:
+            gr.append(f"overflow {g['gr_overflow']:+.2f}")
+        if g.get("gr_vias"):
+            gr.append(f"vias {g['gr_vias']:+d}")
+        if abs(g.get("gr_wire_mm", 0)) >= 0.5:
+            gr.append(f"wire {g['gr_wire_mm']:+.1f} mm")
+        if g.get("gr_failed"):
+            gr.append(f"failed nets {g['gr_failed']:+d}")
+        parts.append("routed: " + (", ".join(gr) or "neutral"))
     return ", ".join(parts) or "neutral"
 
 
@@ -83,6 +96,8 @@ def _fmt_sugg(s: dict) -> str:
         return txt + " [" + "; ".join(e for e in extra if e) + "]"
     if a == "make_room":
         return f"make room for {s['ref']} near {s['near_pin']} (no legal spot now)"
+    if a == "routing_setup":
+        return f"routing setup for {s['net']}: {s['why']}"
     if a == "delete_copper":
         return f"delete stray {s['net']} copper in {s['rect']}"
     return json.dumps(s, ensure_ascii=False)
@@ -98,6 +113,12 @@ def summary_md(d: dict, top: int = 12) -> str:
     L.append("## Metrics")
     L.append(f"- placement: {p['components']} parts, {p['routing_nets']} routed nets, air-wire crossings **{p['crossings']}**, "
              f"MST {p['mst_mm']} mm, RUDY peak {p['rudy_peak']} / overflow {p['rudy_overflow']}")
+    g = m.get("global_route")
+    if g:
+        L.append(f"- global route (estimate): {g['wire_mm']} mm, **{g['vias_signal']} signal vias** "
+                 f"(+{g['vias_plane']} plane fan-out), overflow **{g['overflow']}** on {g['overflow_edges']} edges / "
+                 f"{g['overflow_via_cells']} via cells, pin-access overflow {g['overflow_fanout']}, "
+                 f"failed {len(g.get('failed_nets', []))}, util peak {g['util_peak']}")
     if r:
         L.append(f"- routing: {r['total_mm']} mm, **{r['vias']} vias**, unrouted **{r['unrouted']}**, dangling {r['dangling']}, "
                  f"detour p50/p90 {r['detour_p50']}/{r['detour_p90']}, copper util peak {r['routed_peak']}")
@@ -148,6 +169,8 @@ def summary_md(d: dict, top: int = 12) -> str:
                 L.append("- keepout: " + "; ".join(f"{x['except_nets_of']} band {x['rect']}" for x in rs))
             elif t == "reserve_channel":
                 L.append("- reserve_channel: " + "; ".join(f"{x['region']} ≥{x['min_width_mil']} mil ({len(x['nets'])} nets)" for x in rs))
+            elif t == "plane_fanout":
+                L.append("- plane_fanout: " + ", ".join(f"{x['net']}→{'/'.join(x['layers'])}" for x in rs))
             elif t == "diff_pair":
                 L.append("- diff_pair: " + ", ".join(f"{x['p']}/{x['n']}" for x in rs))
             else:
@@ -171,7 +194,9 @@ def diff_reports(a: dict, b: dict) -> dict:
     routed_a = a["metrics"].get("routing") is not None
     routed_b = b["metrics"].get("routing") is not None
     comparable = routed_a == routed_b
-    fa, fb = flat(a["metrics"]), flat(b["metrics"])
+    noise = ("global_route.seconds", "global_route.iterations", "global_route.overflow_first_pass")
+    fa = {k: v for k, v in flat(a["metrics"]).items() if k not in noise}
+    fb = {k: v for k, v in flat(b["metrics"]).items() if k not in noise}
     if not comparable:  # routed vs pre-route (e.g. a what-if move set): compare placement-level facts only
         fa = {k: v for k, v in fa.items() if not k.startswith("routing.") and k != "semantic.diff_worst_skew_mm"}
         fb = {k: v for k, v in fb.items() if not k.startswith("routing.") and k != "semantic.diff_worst_skew_mm"}
@@ -197,8 +222,10 @@ def diff_reports(a: dict, b: dict) -> dict:
 
 
 def _routing_dependent(i: dict) -> bool:
-    k = i["kind"]
-    return k in ("unrouted", "dangling_copper", "detour", "diffpair") or         (k == "congestion" and i.get("detail", {}).get("source") == "routed")
+    k, src = i["kind"], i.get("detail", {}).get("source")
+    if k in ("detour", "congestion"):
+        return src in (None, "routed")
+    return k in ("unrouted", "dangling_copper", "diffpair", "plane_net_traces")
 
 
 def diff_md(dd: dict) -> str:

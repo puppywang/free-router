@@ -12,7 +12,9 @@ from free_router.cli import main  # noqa: E402
 from free_router.congestion import Grid, hotspots, rudy_map  # noqa: E402
 from free_router.copper import CopperGraph, connectivity_report  # noqa: E402
 from free_router.crossing import count_crossings  # noqa: E402
-from free_router.model import Board, Comp, Pad, Seg  # noqa: E402
+from free_router.groute import GlobalRouter  # noqa: E402
+from free_router.model import Board, Comp, Pad, Seg, Via  # noqa: E402
+from free_router.placement import with_moves  # noqa: E402
 from free_router.report import diff_reports, to_json  # noqa: E402
 
 
@@ -50,6 +52,7 @@ class Crossings(unittest.TestCase):
         self.assertLessEqual(sugg[0]["gain"]["crossings"], -6)
         self.assertTrue(sugg[0]["legal"])
         self.assertTrue(any(r["type"] == "orient" and r["ref"] == "U2" for r in rep["rules_proposed"]))
+        self.assertEqual(sugg[0]["verified_by"], "global_route")
 
 
 class Connectivity(unittest.TestCase):
@@ -134,11 +137,12 @@ class DiffAndCli(unittest.TestCase):
                 {"des": "R2", "fp": "R0603", "id": "b", "layer": 1, "rot": 0, "x": 200, "y": 0,
                  "bbox": {"minX": 160, "minY": -20, "maxX": 240, "maxY": 20},
                  "pins": [{"n": "1", "net": "S", "x": 180, "y": 0}, {"n": "2", "net": "GND", "x": 220, "y": 0}]}]}
-            json.dump(raw, open(os.path.join(d, "work", "board.json"), "w"))
-            json.dump({"lines": [["S", 1, -220, 0, 180, 0, 5]], "vias": []},
-                      open(os.path.join(d, "work", "tracks.json"), "w"))
-            json.dump({"board_half_x": 500, "board_half_y": 300, "pours": [{"net": "GND", "layers": [2]}]},
-                      open(os.path.join(d, "floorplan.json"), "w"))
+            for name, obj in (("work/board.json", raw),
+                              ("work/tracks.json", {"lines": [["S", 1, -220, 0, 180, 0, 5]], "vias": []}),
+                              ("floorplan.json", {"board_half_x": 500, "board_half_y": 300,
+                                                  "pours": [{"net": "GND", "layers": [2]}]})):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as fh:
+                    json.dump(obj, fh)
             out = os.path.join(d, "run")
             rc = main(["analyze", "--work", d, "--out", out, "--json"])
             self.assertEqual(rc, 0)
@@ -148,6 +152,63 @@ class DiffAndCli(unittest.TestCase):
             self.assertEqual(rep["metrics"]["routing"]["unrouted"], 1)
             self.assertEqual(rep["issues"][0]["nets"], ["GND"])
             self.assertTrue(os.path.isfile(os.path.join(out, "overlay.png")))
+
+
+class GlobalRoute(unittest.TestCase):
+    def test_crossing_nets_use_a_via_on_two_layers(self):
+        parts = [comp("A1", -300, 0, [(1, "A", 0, 0)]), comp("A2", 300, 0, [(1, "A", 0, 0)]),
+                 comp("B1", 0, -300, [(1, "B", 0, 0)]), comp("B2", 0, 300, [(1, "B", 0, 0)])]
+        gr = GlobalRouter(board(parts, outline=(-500, -500, 500, 500)))
+        s = gr.run()
+        self.assertEqual(s["failed_nets"], [])
+        self.assertEqual(s["overflow"], 0)
+        self.assertGreaterEqual(s["vias_signal"], 1)  # one of the two must change layer to cross
+
+    def _channel(self):
+        n = 30
+        left = comp("U1", -500, 0, [(i, f"N{i}", 0, -290 + i * 20) for i in range(n)], size=(60, 620), fixed=True)
+        right = comp("U2", 500, 0, [(i, f"N{i}", 0, -290 + i * 20) for i in range(n)], size=(60, 620))
+        wall = Comp("W1", "WALL", 0, 0, 0.0, (-60, -400, 60, 400),
+                    [Pad("W1", "1", "", 0, -230, 100, 360), Pad("W1", "2", "", 0, 230, 100, 360)], True)
+        return board([left, right, wall], outline=(-700, -400, 700, 400), layers=("Top",))
+
+    def test_narrow_channel_overflows_and_is_attributed(self):
+        b = self._channel()
+        gr = GlobalRouter(b)
+        self.assertGreater(gr.run()["overflow"], 0)
+        rep = analyze(b)
+        cg = [i for i in rep["issues"] if i["kind"] == "congestion" and i["detail"]["source"] == "global"]
+        self.assertTrue(cg, "global-route hotspot not reported")
+        x0, _, x1, _ = cg[0]["region"]
+        self.assertTrue(x0 <= 0 <= x1, f"hotspot {cg[0]['region']} not at the gap")
+        self.assertTrue(all(n.startswith("N") for n in cg[0]["nets"]))
+
+    def test_evaluate_moves_untwists_a_bundle(self):
+        b = twisted()
+        gr = GlobalRouter(b)
+        before = gr.run()
+        c = b.comps["U2"]
+        r = gr.evaluate_moves(with_moves(b, [{"ref": "U2", "x": c.x, "y": c.y, "rot": 180}]), ["U2"])
+        self.assertLess(r["gain"]["gr_vias"], 0, f"before {before['vias_signal']} vias, gain {r['gain']}")
+        self.assertLessEqual(r["gain"]["gr_overflow"], 0)
+
+
+class PlaneTraces(unittest.TestCase):
+    def test_plane_net_routed_as_traces_is_flagged(self):
+        a = comp("C1", -600, 0, [(1, "GND", 0, 0), (2, "S", 40, 0)])
+        c = comp("C2", 600, 0, [(1, "GND", 0, 0), (2, "S", -40, 0)])
+        segs = [Seg("GND", "Top", -600, 0, -600, 200, 8), Seg("GND", "Top", -600, 200, 600, 200, 8),
+                Seg("GND", "Top", 600, 200, 600, 0, 8), Seg("S", "Top", -560, 0, 560, 0, 5),
+                Seg("GND", "Top", -600, 0, -600, -40, 8)]  # short stub to a via: the intended pattern
+        b = board([a, c], segs, planes={"GND": ["Bottom"]})
+        b.vias = [Via("GND", -600, -40)]
+        rep = analyze(b)
+        pt = [i for i in rep["issues"] if i["kind"] == "plane_net_traces"]
+        self.assertEqual(len(pt), 1)
+        self.assertAlmostEqual(pt[0]["detail"]["trace_mm_by_layer"]["Top"], 1600 * 0.0254, delta=0.5)
+        self.assertGreater(pt[0]["detail"]["fanout_stub_mm"], 0)
+        self.assertEqual(pt[0]["suggestions"][0]["action"], "routing_setup")
+        self.assertTrue(any(r["type"] == "plane_fanout" and r["net"] == "GND" for r in rep["rules_proposed"]))
 
 
 if __name__ == "__main__":

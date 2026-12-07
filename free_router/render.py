@@ -7,7 +7,8 @@ from PIL import Image, ImageDraw, ImageFont
 LAYER_RGB = {"Top": (220, 60, 50), "Bottom": (60, 110, 230), "Inner1": (70, 180, 90), "Inner2": (230, 160, 40)}
 KIND_RGB = {"unrouted": (255, 0, 255), "dangling_copper": (255, 120, 255), "congestion": (255, 70, 70),
             "crossing": (255, 220, 0), "pin_escape": (0, 220, 255), "decap_loop": (120, 255, 120),
-            "crystal": (255, 160, 0), "diffpair": (200, 120, 255), "detour": (255, 255, 255)}
+            "crystal": (255, 160, 0), "diffpair": (200, 120, 255), "detour": (255, 255, 255),
+            "plane_net_traces": (255, 130, 130)}
 
 
 def _heat_rgb(u: float):
@@ -41,7 +42,7 @@ def render(board, report_raw: dict, path: str, heat: str = "auto", scale: float 
     maps = report_raw.get("_maps", {})
     grid = maps.get("grid")
     if heat == "auto":
-        heat = "routed" if maps.get("routed") is not None else "rudy"
+        heat = next((k for k in ("routed", "global", "rudy") if maps.get(k) is not None), "rudy")
     util = maps.get(heat)
     over = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     od = ImageDraw.Draw(over)

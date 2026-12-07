@@ -144,8 +144,16 @@ placer.py (SA, 代价=MST线长+交叉) ──► candidates ──► Freerouti
 1. 新布线器做成**独立仓库**（`free-router`），MCP 通过命令行或 JSON 调用。
 2. 引脚交换（回写原理图）**单独设计，不进第一期**。
 3. P1 分析器已实现，用法见仓库 [README](../README.md)。
+4. MCP 已接入：`pcb_flow_analyze` / `pcb_flow_apply_moves`（easyeda-all-in-one-mcp，调用 `free-router analyze --json`）。
+5. P2 全局布线器已实现（`free_router/groute.py`），默认开启（`engine: "global"`）：
+   - 模型：gcell 网格（默认 50 mil）× 全部铜层，边容量 = 格宽 / 线距，焊盘占用按 0.85 折减，平面层乘 `plane_factor`；每格有过孔容量；平面网络的每个贴片焊盘预占一个扇出过孔。
+   - 算法：按 Prim 顺序把每个网络连成树，多源 A*；PathFinder 协商拥塞，代价 =（基础 + 历史）×（1 + 当前惩罚 × 超限量）；奇偶层交替首选 H/V 方向，逆向走线加价，否则全局布线会低估过孔。
+   - 输出：线长、信号过孔、平面扇出过孔、可解溢出、焊盘接入溢出（布局问题，单独统计）、每网络绕行比和过孔数、利用率热图。
+   - what-if：先用代理指标（交叉、MST、RUDY）粗筛，再对前 `gr_verify_top` 个候选做增量全局布线（只重布受影响网络，再在邻域协商 3 轮），单次约 30–40 ms。打分以溢出 > 过孔 > 线长为序，交叉只作平手裁决。
+   - RC4 实测：整板全局布线约 0.25 s，估计 2489 mm、32 个信号过孔、无溢出；完整预布线分析约 10 s，大部分时间花在代理粗筛上。
+6. 新增问题类型 `plane_net_traces`：平面网络被布成长走线。RC4 上 GND / +3V3 共约 970 mm 走线在 Top，原因是 `dsn_prep.py` 没有在 DSN 里声明平面，Freerouting 把它们当普通信号布。建议在 DSN 中声明平面层，或把这两个网络排除出自动布线、每个贴片焊盘短引线加过孔打到平面。
 
 待定：
 
 - L2 默认引擎用 Freerouting 2.6 原生二进制还是 fastroute，需要先在 RC4 上实测。
-- MCP 侧的接入方式：新增 `pcb_flow_analyze` 工具调用 `free-router analyze --json`。
+- 代理粗筛（`_try_shift` 每个器件 20 次全图 RUDY + 交叉计算）是现在的主要耗时，可以改为增量计算，或直接用全局布线的局部重布代替。

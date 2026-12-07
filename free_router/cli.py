@@ -33,6 +33,8 @@ def cmd_analyze(a) -> int:
     cfg = _read_json(a.config) if a.config else {}
     if a.no_whatif:
         cfg["whatif"] = False
+    if a.engine:
+        cfg["engine"] = a.engine
     board = load_board(f["board"], f["tracks"], f["floorplan"], f["dsn"])
     if a.moves:
         mv = _read_json(a.moves)
@@ -51,9 +53,13 @@ def cmd_analyze(a) -> int:
         if board.routed:
             paths["rudy"] = render(board, rep, os.path.join(out, "rudy.png"), heat="rudy", top_issues=a.top,
                                    show_tracks=False)
+            if rep["_maps"].get("global") is not None:
+                paths["global"] = render(board, rep, os.path.join(out, "global.png"), heat="global",
+                                         top_issues=a.top, show_tracks=False)
     m = rep["metrics"]
     brief = {"out": out, "files": paths, "issues": len(rep["issues"]), "rules": len(rep["rules_proposed"]),
-             "placement": m["placement"], "routing": m["routing"], "semantic": m["semantic"],
+             "placement": m["placement"], "global_route": m.get("global_route"), "routing": m["routing"],
+             "semantic": m["semantic"],
              "top": [f"{i['id']} {i['kind']} {i['severity']}" for i in rep["issues"][:a.top]]}
     if a.json:
         print(json.dumps(brief, ensure_ascii=False, default=str))
@@ -97,6 +103,8 @@ def main(argv=None) -> int:
     an.add_argument("--top", type=int, default=12)
     an.add_argument("--no-render", action="store_true")
     an.add_argument("--no-whatif", action="store_true", help="skip what-if move evaluation (faster)")
+    an.add_argument("--engine", choices=("global", "proxy"),
+                    help="global = run the global router (default); proxy = RUDY / air-wire estimates only")
     an.add_argument("--json", action="store_true", help="print a JSON brief instead of the Markdown summary")
     an.set_defaults(fn=cmd_analyze)
 

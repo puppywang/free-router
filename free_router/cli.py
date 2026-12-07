@@ -95,7 +95,7 @@ def main(argv=None) -> int:
     an = sub.add_parser("analyze", help="analyse a placed (optionally routed) board")
     an.add_argument("--work", help="pcb-flow work dir (holds floorplan.json and work/board.json ...)")
     an.add_argument("--board")
-    an.add_argument("--tracks", help="tracks.json, or 'none'")
+    an.add_argument("--tracks", help="tracks.json, a Specctra session (.ses) from the autorouter, or 'none'")
     an.add_argument("--floorplan")
     an.add_argument("--dsn", help="Specctra DSN for exact pads, or 'none'")
     an.add_argument("--sch", help="schematic parts snapshot (values, decap ownership), or 'none'")

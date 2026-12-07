@@ -3,7 +3,8 @@
 Expected layout (as written by easyeda-all-in-one-mcp `pcb-flow`):
     <dir>/floorplan.json          board spec (optional but recommended)
     <dir>/work/board.json         components + pins (required)
-    <dir>/work/tracks.json        routed copper (optional -> pre-route analysis only)
+    <dir>/work/tracks.json        routed copper (optional -> pre-route analysis only); a Specctra session
+                                  (.ses) from Freerouting / fastroute works too, without importing it first
     <dir>/work/route.dsn          Specctra export (optional -> exact pad shapes/layers)
     <dir>/work/sch.json           schematic parts snapshot (optional -> component values and which IC a
                                   decoupling cap belongs to, by schematic proximity)
@@ -15,6 +16,7 @@ import math
 import os
 
 from .dsn import read_dsn
+from .ses import read_ses
 from .model import ALL_LAYERS, Board, Comp, Pad, Rules, Seg, Via
 
 EASYEDA_LAYER = {1: "Top", 2: "Bottom"}
@@ -111,7 +113,13 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     if dsn_path:
         with open(dsn_path, encoding="utf-8", errors="replace") as f:
             dsn = read_dsn(f.read())
-    tracks = _read_json(tracks_path) if tracks_path else None
+    ses = None
+    if tracks_path and tracks_path.lower().endswith(".ses"):
+        with open(tracks_path, encoding="utf-8", errors="replace") as f:
+            ses = read_ses(f.read())
+        tracks = None
+    else:
+        tracks = _read_json(tracks_path) if tracks_path else None
 
     # ---- outline ---------------------------------------------------------
     if "board_half_x" in spec or "board_half" in spec:
@@ -158,6 +166,8 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
         layer_set = {_dsn_layer(l) for l in dsn["layers"]}
     if tracks:
         layer_set |= {EASYEDA_LAYER.get(int(l[1]), str(l[1])) for l in tracks.get("lines", [])}
+    if ses:
+        layer_set |= {_dsn_layer(w[1]) for w in ses["wires"]}
     for pour in spec.get("pours", []):
         layer_set |= {EASYEDA_LAYER.get(int(l), str(l)) for l in pour.get("layers", [])}
     layer_set |= {"Top", "Bottom"}
@@ -220,9 +230,21 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
         for v in tracks.get("vias", []):
             vias.append(Via(v[0] or "", float(v[1]), float(v[2]), float(v[3]) if len(v) > 3 else 24.0,
                             float(v[4]) if len(v) > 4 else 12.0))
+    if ses:
+        # session coordinates are in the DSN frame: shift to the board centre like the DSN pins above
+        if dsn and dsn["boundary"]:
+            b = dsn["boundary"]
+            sx, sy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        else:  # EasyEDA exports with the origin at the board's lower-left corner
+            sx, sy = -outline[0], -outline[1]
+        for net, lay, w, pts in ses["wires"]:
+            for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+                segs.append(Seg(net, _dsn_layer(lay), x1 - sx, y1 - sy, x2 - sx, y2 - sy, w))
+        for net, ps, x, y in ses["vias"]:
+            vias.append(Via(net, x - sx, y - sy, ses["via_d"].get(ps, 24.0)))
 
     return Board(outline=outline, layers=layers, comps=comps, segs=segs, vias=vias, rules=rules, planes=planes,
-                 diff_pairs=list(spec.get("diff_pairs", [])), routed=tracks is not None,
+                 diff_pairs=list(spec.get("diff_pairs", [])), routed=tracks is not None or ses is not None,
                  source={"board": board_path, "tracks": tracks_path, "floorplan": floorplan_path, "dsn": dsn_path,
                          "sch": sch_path, "spec": spec},
                  sch={k: v for k, v in sch.items() if k in comps})

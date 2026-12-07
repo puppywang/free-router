@@ -155,6 +155,36 @@ class DiffAndCli(unittest.TestCase):
             self.assertEqual(rep["issues"][0]["nets"], ["GND"])
             self.assertTrue(os.path.isfile(os.path.join(out, "overlay.png")))
 
+    def test_ses_session_is_read_as_tracks(self):
+        from free_router.io_easyeda import load_board
+        with tempfile.TemporaryDirectory() as d:
+            raw = {"comps": [
+                {"des": "R1", "fp": "R0603", "layer": 1, "rot": 0, "x": -200, "y": 0,
+                 "bbox": {"minX": -240, "minY": -20, "maxX": -160, "maxY": 20},
+                 "pins": [{"n": "1", "net": "S", "x": -220, "y": 0}, {"n": "2", "net": "GND", "x": -180, "y": 0}]},
+                {"des": "R2", "fp": "R0603", "layer": 1, "rot": 0, "x": 200, "y": 0,
+                 "bbox": {"minX": 160, "minY": -20, "maxX": 240, "maxY": 20},
+                 "pins": [{"n": "1", "net": "S", "x": 180, "y": 0}, {"n": "2", "net": "GND", "x": 220, "y": 0}]}]}
+            # session in the DSN frame (origin = lower-left corner of a 1000 x 600 mil board), 1/1000 mil units
+            ses = """(session s (routes (resolution mil 1000)
+              (library_out (padstack via0 (shape (circle TopLayer 24000 0 0)) (shape (circle BottomLayer 24000 0 0))))
+              (network_out
+                (net S (wire (path TopLayer 5000 280000 300000 500000 300000 680000 300000)))
+                (net GND (via via0 320000 280000)))))"""
+            paths = {}
+            for name, obj in (("board.json", raw), ("fp.json", {"board_half_x": 500, "board_half_y": 300})):
+                paths[name] = os.path.join(d, name)
+                with open(paths[name], "w", encoding="utf-8") as fh:
+                    json.dump(obj, fh)
+            paths["ses"] = os.path.join(d, "route.ses")
+            with open(paths["ses"], "w", encoding="utf-8") as fh:
+                fh.write(ses)
+            b = load_board(paths["board.json"], paths["ses"], paths["fp.json"])
+            self.assertTrue(b.routed)
+            self.assertEqual([(s.layer, s.x1, s.x2, s.y1, s.w) for s in b.segs],
+                             [("Top", -220, 0, 0, 5), ("Top", 0, 180, 0, 5)])
+            self.assertEqual([(v.net, v.x, v.y, v.d) for v in b.vias], [("GND", -180, -20, 24)])
+
 
 class GlobalRoute(unittest.TestCase):
     def test_crossing_nets_use_a_via_on_two_layers(self):

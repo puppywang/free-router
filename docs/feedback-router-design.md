@@ -156,8 +156,8 @@ placer.py (SA, 代价=MST线长+交叉) ──► candidates ──► Freerouti
    - 合法位置搜索向量化。
    - 全局布线器状态改为 numpy 数组，A* 有可选的 C 内核（ctypes，`python -m free_router.native.build`），与纯 Python 结果完全相同；what-if 只替换被移动器件的容量贡献、只重布受影响网络。整板布线 0.243 s → 0.048 s，单次 what-if 32 ms → 1.9 ms；49 IC / 500 网络的合成板整板 20 s → 1.65 s。
 6. 新增问题类型 `plane_net_traces`：平面网络被布成长走线。RC4 上 GND / +3V3 共约 970 mm 走线在 Top，原因是 `dsn_prep.py` 没有在 DSN 里声明平面，Freerouting 把它们当普通信号布。建议在 DSN 中声明平面层，或把这两个网络排除出自动布线、每个贴片焊盘短引线加过孔打到平面。
+8. L2 引擎实测（2026-12-08，详见 [router-engine-trial.md](router-engine-trial.md)）：默认改为 Freerouting 2.6 原生 CLI，同时在 DSN 里声明平面（`dsn_planes: solid`）。RC4 上 GND / +3V3 走线从约 890 mm 降到 0，总线长减少 20%，信号过孔持平。Freerouting 2.1.0 处理不了平面；fastroute 在这块板上不比 2.6 快，平面处理也更弱，保留为可选。free-router 可直接读 SES 评估布线结果。
 
 待定：
 
-- L2 默认引擎用 Freerouting 2.6 原生二进制还是 fastroute，需要先在 RC4 上实测。
 - 大板（上千网络）整板全局布线仍需数秒，约 75% 在 A* 内。下一步可选：FastRoute 式模式布线（L/Z 形）打底、只在拥塞区迷宫搜索；整网布线与协商循环下沉到 C；多网络并行协商。这些会改变布线结果，需要重新标定。

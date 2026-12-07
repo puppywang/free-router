@@ -186,14 +186,18 @@ def run_router(args, log_path, timeout_s) -> dict:
     secs = time.time() - t0
     with open(log_path, encoding="utf-8", errors="replace") as f:
         txt = f.read()
+    return {"exit": proc.returncode, "killed": killed, "seconds": round(secs, 1),
+            # the router stops itself at its budget (timeout_s - 5) and writes its best result
+            "timed_out": killed or secs >= max(10, int(timeout_s) - 5) - 1, **parse_router_log(txt)}
+
+
+def parse_router_log(txt: str) -> dict:
+    """Final unrouted / clearance-violation counts from a Freerouting log; violations exclude pre-existing ones."""
     pre = int((re.search(r"Board has (\d+) pre-existing clearance", txt) or [0, 0])[1])
     m = (re.findall(r"incomplete connections: (\d+), clearance violations: (\d+)", txt)
          or re.findall(r"\((\d+) unrouted and (\d+) violations\)", txt))
     inc, vio = (int(m[-1][0]), int(m[-1][1])) if m else (None, None)
-    return {"exit": proc.returncode, "killed": killed, "seconds": round(secs, 1),
-            # the router stops itself at its budget (timeout_s - 5) and writes its best result
-            "timed_out": killed or secs >= max(10, int(timeout_s) - 5) - 1,
-            "incomplete": inc, "violations": None if vio is None else vio - pre, "pre_existing_violations": pre}
+    return {"incomplete": inc, "violations": None if vio is None else vio - pre, "pre_existing_violations": pre}
 
 
 # ---------------------------------------------------------------------------------------------- metrics
@@ -205,8 +209,12 @@ def _inner(layer: str) -> bool:
 def session_metrics(fixture: str, ses: str, dsn: str) -> dict:
     """Quality metrics of a routed session, from free-router's own reading of the copper."""
     sch = os.path.join(fixture, "sch.json")
-    board = load_board(os.path.join(fixture, "board.json"), ses, os.path.join(fixture, "floorplan.json"), dsn,
-                       sch if os.path.isfile(sch) else None)
+    return metrics_for(os.path.join(fixture, "board.json"), os.path.join(fixture, "floorplan.json"),
+                       sch if os.path.isfile(sch) else None, ses, dsn)
+
+
+def metrics_for(board_path, floorplan, sch, ses, dsn) -> dict:
+    board = load_board(board_path, ses, floorplan, dsn, sch)
     rep = analyze(board, {"engine": "proxy", "whatif": False, "plane_trace_min_mm": 0.0})
     r = rep["metrics"]["routing"] or {}
     plane_net_mm = sum(sum(i["detail"]["trace_mm_by_layer"].values()) for i in rep["issues"] if i["kind"] == "plane_net_traces")
@@ -347,7 +355,8 @@ def flat(r: dict) -> dict:
     if "error" in r:
         return {}
     m, rt = r["metrics"], r["router"]
-    return {"score": r["score"], "unrouted": max(rt.get("incomplete") or 0, m.get("unrouted") or 0),
+    return {"score": r["score"], "score_route": round(r["score"] - r["parts"].get("diff", 0.0), 1),
+            "unrouted": max(rt.get("incomplete") or 0, m.get("unrouted") or 0),
             "new_violations": rt.get("violations"), "vias_signal": m["vias_signal"],
             "vias_plane_fanout": m["vias_plane_fanout"], "total_mm": m["total_mm"],
             "plane_net_trace_mm": m["plane_net_trace_mm"], "plane_layer_signal_mm": m["plane_layer_signal_mm"],
@@ -407,3 +416,158 @@ def read_results(path: str) -> dict:
     p = os.path.join(path, "results.json") if os.path.isdir(path) else path
     with open(p, encoding="utf-8") as f:
         return json.load(f)
+
+
+# ---------------------------------------------------------------------------------------------- parameter sweep
+
+def parse_grid(items) -> dict:
+    """["scoring.via_costs=25,50,100", ...] -> {"scoring.via_costs": ["25", "50", "100"], ...}"""
+    grid = {}
+    for s in items or []:
+        k, _, v = s.partition("=")
+        vals = [x.strip() for x in v.split(",") if x.strip()]
+        if not k or not vals:
+            raise ValueError(f"expected key=v1,v2,..., got {s!r}")
+        grid[k.strip()] = vals
+    return grid
+
+
+def combos(grid: dict, mode="product") -> list:
+    """All combinations ("product"), or one parameter at a time around each one's first value ("axes")."""
+    keys = list(grid)
+    if mode == "axes":
+        base = {k: grid[k][0] for k in keys}
+        out = [dict(base)]
+        for k in keys:
+            out += [{**base, k: v} for v in grid[k][1:]]
+        return out
+    out = [{}]
+    for k in keys:
+        out = [{**c, k: v} for c in out for v in grid[k]]
+    return out
+
+
+def combo_tag(params: dict) -> str:
+    if not params:
+        return "default"
+    return "_".join(f"{k.split('.')[-1]}-{v}" for k, v in sorted(params.items()))
+
+
+def sweep(cfg, out_dir, grid, only=None, opts=None, jobs=1, mode="product", progress=None) -> dict:
+    """Route every case under every parameter combination; one bench-style results.json per combination."""
+    opts = opts or {}
+    exe = find_router()
+    cases = [c for c in cfg["cases"] if not only or c["name"] in only]
+    runs = combos(grid, mode)
+    os.makedirs(out_dir, exist_ok=True)
+    lock = threading.Lock()
+
+    def one(job):
+        params, case = job
+        o = {**opts, "params": {**(opts.get("params") or {}), **params}}
+        r = run_case(cfg, case, os.path.join(out_dir, combo_tag(params)), o, exe)
+        if progress:
+            with lock:
+                progress(params, r)
+        return combo_tag(params), r
+
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+        done = list(ex.map(one, [(p, c) for p in runs for c in cases]))
+    rows = []
+    for params in runs:
+        tag = combo_tag(params)
+        res = [r for t, r in done if t == tag]
+        doc = {"meta": {"tool": "free-router bench", "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "router": {"exe": os.path.basename(exe), "version": ROUTER_VERSION},
+                        "options": {**opts, "params": params}, "weights": WEIGHTS, "seconds": None},
+               "cases": res,
+               "total": {"score": round(sum(r.get("score", 0) for r in res), 1), "gate": all(r.get("gate") for r in res),
+                         "errors": sum(1 for r in res if "error" in r)}}
+        with open(os.path.join(out_dir, tag, "results.json"), "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+        rows.append({"tag": tag, "params": params, "total": doc["total"],
+                     "cases": {r["name"]: {**flat(r), "gate": r.get("gate"), "error": r.get("error")} for r in res}})
+    out = {"meta": {"created": time.strftime("%Y-%m-%dT%H:%M:%S"), "grid": grid, "mode": mode, "options": opts,
+                    "cases": [c["name"] for c in cases], "weights": WEIGHTS, "seconds": round(time.time() - t0, 1)},
+           "runs": rows}
+    with open(os.path.join(out_dir, "sweep.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+    return out
+
+
+def sweep_md(sw: dict) -> str:
+    names = sw["meta"]["cases"]
+    rows = sorted(sw["runs"], key=lambda r: (not r["total"]["gate"], r["total"]["score"]))
+    keys = list(sw["meta"]["grid"])
+    lines = [f"# 参数扫描 {sw['meta']['created']}", "",
+             f"{len(sw['runs'])} 组参数 × {len(names)} 块板，方式 `{sw['meta']['mode']}`，总耗时 {sw['meta']['seconds']} s。"
+             "按合计综合分排序（门槛未通过的排在后面）。每块板一格：综合分 / 信号过孔 / 总线长 mm。", "",
+             "| # | " + " | ".join(k.split(".")[-1] for k in keys) + " | 合计 | 门槛 | " + " | ".join(names) + " |",
+             "|---|" + "---|" * (len(keys) + 2 + len(names))]
+    for i, r in enumerate(rows, 1):
+        cells = []
+        for n in names:
+            c = r["cases"].get(n, {})
+            cells.append("出错" if c.get("error") else
+                         f"{_fmt(c.get('score'))} / {c.get('vias_signal')} / {_fmt(c.get('total_mm'))}"
+                         + ("" if c.get("gate") else " ✗"))
+        lines.append(f"| {i} | " + " | ".join(str(r["params"].get(k, "")) for k in keys)
+                     + f" | {r['total']['score']} | {'通过' if r['total']['gate'] else '未通过'} | " + " | ".join(cells) + " |")
+    if SEED_KEY in sw["meta"]["grid"]:
+        lines += ["", *seed_groups_md(sw)]
+    lines += ["", "## 每块板的最好参数", "", "| 板 | 参数 | 综合分 | 信号过孔 | 总线长 mm |", "|---|---|---|---|---|"]
+    for n in names:
+        ok = [r for r in sw["runs"] if r["cases"].get(n, {}).get("gate")]
+        if ok:
+            b = min(ok, key=lambda r: r["cases"][n]["score"])
+            c = b["cases"][n]
+            lines.append(f"| {n} | `{b['tag']}` | {c['score']} | {c['vias_signal']} | {_fmt(c['total_mm'])} |")
+    return "\n".join(lines) + "\n"
+
+
+SEED_KEY = "autorouter.item_order_seed"
+
+
+def seed_groups(sw: dict) -> list:
+    """Runs that differ only in the routing-order seed, pooled: per board mean / best / gate rate."""
+    import statistics
+    groups = {}
+    for r in sw["runs"]:
+        key = tuple(sorted((k, v) for k, v in r["params"].items() if k != SEED_KEY))
+        groups.setdefault(key, []).append(r)
+    out = []
+    for key, rs in groups.items():
+        g = {"params": dict(key), "seeds": len(rs), "cases": {}}
+        for n in sw["meta"]["cases"]:
+            cs = [r["cases"].get(n, {}) for r in rs]
+            ok = [c for c in cs if not c.get("error") and c.get("score") is not None]
+            if not ok:
+                continue
+            mean = lambda k: round(statistics.mean(c[k] for c in ok), 1)  # noqa: E731
+            g["cases"][n] = {"score_mean": mean("score"), "score_best": min(c["score"] for c in ok),
+                             "route_mean": mean("score_route"), "vias_mean": mean("vias_signal"),
+                             "mm_mean": mean("total_mm"), "gate": f"{sum(1 for c in ok if c.get('gate'))}/{len(cs)}"}
+        g["route_mean_total"] = round(sum(c["route_mean"] for c in g["cases"].values()), 1)
+        g["score_mean_total"] = round(sum(c["score_mean"] for c in g["cases"].values()), 1)
+        out.append(g)
+    return sorted(out, key=lambda g: g["route_mean_total"])
+
+
+def seed_groups_md(sw: dict) -> list:
+    names = sw["meta"]["cases"]
+    keys = [k for k in sw["meta"]["grid"] if k != SEED_KEY]
+    lines = ["## 按种子汇总", "",
+             "同一组参数、不同布线顺序种子的结果合在一起看。按「布线分」均值合计排序；布线分是综合分去掉差分对一项，"
+             "差分对受布线顺序影响很大，单独看。每块板一格：布线分均值 / 综合分均值（最好） / 信号过孔均值 / 线长均值 mm / 门槛通过数。", "",
+             "| " + " | ".join(k.split(".")[-1] for k in keys) + " | 种子数 | 布线分合计 | 综合分合计 | " + " | ".join(names) + " |",
+             "|" + "---|" * (len(keys) + 3 + len(names))]
+    for g in seed_groups(sw):
+        cells = []
+        for n in names:
+            c = g["cases"].get(n)
+            cells.append("—" if not c else f"{c['route_mean']} / {c['score_mean']}（{c['score_best']}） / {c['vias_mean']} / "
+                                         f"{c['mm_mean']:.0f} / {c['gate']}")
+        lines.append("| " + " | ".join(str(g["params"].get(k, "")) for k in keys)
+                     + f" | {g['seeds']} | {g['route_mean_total']} | {g['score_mean_total']} | " + " | ".join(cells) + " |")
+    return lines

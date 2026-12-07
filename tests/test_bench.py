@@ -108,6 +108,22 @@ class Bench(unittest.TestCase):
             md = bench.summary_md(worse, doc)
             self.assertIn("**3 (+3)**", md)
 
+    def test_grid_combinations_and_seed_pooling(self):
+        g = bench.parse_grid(["a.x=1,2", "autorouter.item_order_seed=1,2,3"])
+        self.assertEqual(len(bench.combos(g)), 6)
+        self.assertEqual(bench.combos({"a": ["1", "2", "3"], "b": ["x", "y"]}, "axes"),
+                         [{"a": "1", "b": "x"}, {"a": "2", "b": "x"}, {"a": "3", "b": "x"}, {"a": "1", "b": "y"}])
+        runs = []
+        for p in bench.combos(g):
+            s = 100 + 10 * int(p["a.x"]) + int(p["autorouter.item_order_seed"])
+            runs.append({"tag": bench.combo_tag(p), "params": p, "total": {"score": s, "gate": True},
+                         "cases": {"b1": {"score": s, "score_route": s - 5, "vias_signal": 10, "total_mm": 50.0, "gate": True}}})
+        groups = bench.seed_groups({"meta": {"cases": ["b1"], "grid": g}, "runs": runs})
+        self.assertEqual([gr["params"] for gr in groups], [{"a.x": "1"}, {"a.x": "2"}])
+        self.assertEqual(groups[0]["cases"]["b1"]["score_mean"], 112.0)
+        self.assertEqual(groups[0]["cases"]["b1"]["score_best"], 111)
+        self.assertEqual(groups[0]["cases"]["b1"]["gate"], "3/3")
+
     def test_missing_fixture_is_reported_per_case(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = bench.load_cases(_setup(d))

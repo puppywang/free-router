@@ -101,6 +101,25 @@ def cmd_bench(a) -> int:
         return 0
     cfg = bench.load_cases(a.cases)
     only = set(a.only) if a.only else None
+    if a.bench_cmd == "sweep":
+        grid = bench.parse_grid(a.grid)
+        opts = {k: v for k, v in {"planes": a.planes, "passes": a.passes, "timeout_s": a.timeout,
+                                  "params": _kv(a.set) or None}.items() if v is not None}
+        out = a.out or os.path.join("runs", "sweep-" + time.strftime("%Y%m%d-%H%M%S"))
+        n = len(bench.combos(grid, a.mode))
+        print(f"sweep -> {out}: {n} combinations", flush=True)
+
+        def prog(params, r):
+            s = f"score {r['score']}" if "score" in r else f"ERROR {r.get('error')}"
+            print(f"  {bench.combo_tag(params)} {r['name']}: {s}", flush=True)
+
+        sw = bench.sweep(cfg, out, grid, only, opts, a.jobs, a.mode, prog)
+        md = bench.sweep_md(sw)
+        with open(os.path.join(out, "sweep.md"), "w", encoding="utf-8") as f:
+            f.write(md)
+        print()
+        print(md)
+        return 0
     if a.bench_cmd == "freeze":
         for r in bench.freeze(cfg, only, a.force):
             print(f"{r['name']}: {r['status']}" + (f" -> {r['dir']}" if r.get("dir") else ""))
@@ -126,6 +145,31 @@ def cmd_bench(a) -> int:
     print()
     print(md)
     return 0 if doc["total"]["errors"] == 0 else 1
+
+
+def cmd_score(a) -> int:
+    """Score one autorouter session (as bench does), e.g. to pick the best of several routing runs."""
+    from . import bench
+    f = find_inputs(a.work) if a.work else {"board": None, "floorplan": None, "dsn": None, "sch": None}
+    for k in ("board", "floorplan", "dsn", "sch"):
+        v = getattr(a, k)
+        if v:
+            f[k] = None if v == "none" else v
+    if not f["board"]:
+        print("error: board.json not found (use --work or --board)", file=sys.stderr)
+        return 2
+    router = {"incomplete": None, "violations": None}
+    if a.router_log:
+        with open(a.router_log, encoding="utf-8", errors="replace") as fh:
+            router = bench.parse_router_log(fh.read())
+    m = bench.metrics_for(f["board"], f["floorplan"], f["sch"], a.ses, f["dsn"])
+    s = bench.score(router, m)
+    if a.router_log is None:  # no router report: gate on our own connectivity only
+        s["gate"] = (m.get("unrouted") or 0) == 0
+    out = {"ses": a.ses, "router": router, "metrics": m, **s,
+           "score_route": round(s["score"] - s["parts"]["diff"], 1), "weights": bench.WEIGHTS}
+    print(json.dumps(out, ensure_ascii=False) if a.json else json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
 
 
 def main(argv=None) -> int:
@@ -162,6 +206,17 @@ def main(argv=None) -> int:
     df.add_argument("--json", action="store_true")
     df.set_defaults(fn=cmd_diff)
 
+    sc = sub.add_parser("score", help="score one autorouter session (.ses) like bench does")
+    sc.add_argument("--ses", required=True)
+    sc.add_argument("--work", help="pcb-flow work dir (board.json, floorplan.json, route.dsn, sch.json)")
+    sc.add_argument("--board")
+    sc.add_argument("--floorplan")
+    sc.add_argument("--dsn", help="the DSN that was routed (exact pads), or 'none'")
+    sc.add_argument("--sch")
+    sc.add_argument("--router-log", help="Freerouting log: unrouted / new clearance violations for the gate")
+    sc.add_argument("--json", action="store_true", help="one-line JSON")
+    sc.set_defaults(fn=cmd_score)
+
     bn = sub.add_parser("bench", help="route a fixed set of boards headless and score the results")
     bsub = bn.add_subparsers(dest="bench_cmd", required=True)
     for name, hlp in (("freeze", "copy each case's live inputs into the fixtures dir"),
@@ -182,6 +237,20 @@ def main(argv=None) -> int:
                            help="Freerouting router setting, passed as --router.KEY=VALUE (e.g. scoring.via_costs=30)")
             p.add_argument("--jobs", type=int, default=1, help="cases routed in parallel")
         p.set_defaults(fn=cmd_bench)
+    p = bsub.add_parser("sweep", help="route every case under every combination of router settings")
+    p.add_argument("--cases", default=os.path.join("bench", "cases.local.json"))
+    p.add_argument("--only", nargs="+", help="case names")
+    p.add_argument("--grid", action="append", required=True, metavar="KEY=V1,V2,...",
+                   help="router setting and the values to try, e.g. scoring.via_costs=25,50,100")
+    p.add_argument("--mode", choices=("product", "axes"), default="product",
+                   help="product = every combination; axes = vary one setting at a time around the first values")
+    p.add_argument("--set", action="append", metavar="KEY=VALUE", help="fixed router setting for every run")
+    p.add_argument("--planes", choices=("solid", "shared", "off"))
+    p.add_argument("--passes", type=int)
+    p.add_argument("--timeout", type=int)
+    p.add_argument("--jobs", type=int, default=4, help="routes in parallel")
+    p.add_argument("--out")
+    p.set_defaults(fn=cmd_bench)
     p = bsub.add_parser("compare", help="compare two bench outputs")
     p.add_argument("before")
     p.add_argument("after")

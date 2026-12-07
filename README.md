@@ -216,7 +216,17 @@ free-router bench freeze                                # 把各板输入冻结�
 free-router bench run --jobs 3 --out runs/bench-a       # 布线并打分，写 results.json 和 summary.md
 free-router bench run --set scoring.via_costs=200 --baseline runs/bench-a --out runs/bench-b
 free-router bench compare runs/bench-a runs/bench-b
+# 参数扫描：每组参数 × 每块板都布一次，按综合分排序；带上种子可以看到同一组参数的波动
+free-router bench sweep --jobs 12 --grid scoring.default_undesired_direction_trace_cost=1.0,1.25,1.5 \
+  --grid scoring.via_costs=50,75 --grid autorouter.item_order_seed=1,2,3,4 --out runs/sweep-x
+# 给单个 SES 打分（与 bench 同一套指标和权重），MCP 多次试布时用它挑最好的一次
+free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/route_s2.log --json
 ```
+
+- `sweep --mode axes` 每次只改一个参数（其余取各自的第一个值），适合先看哪些参数有用。
+- 扫描结果在 `sweep.md`：
+  - 网格里有 `autorouter.item_order_seed` 时，会按其余参数汇总各种子的均值、最好值和门槛通过数；
+  - 「布线分」是综合分去掉差分对一项，差分对受布线顺序影响很大，单独看。
 
 - `bench/cases.local.json` 和 `bench/fixtures/` 都含板子数据，已被 `.gitignore` 忽略。
 - Freerouting 从 `FREEROUTING_CLI` 或 MCP 的安装目录（`pcb_flow_router_setup`）查找。

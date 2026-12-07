@@ -14,6 +14,10 @@ Model
 
 Results: per-net wirelength / vias / overflowed edges, total overflow, congestion maps, and an incremental what-if
 (`evaluate_moves`) that re-routes only nets on moved components.
+
+Performance: state lives in numpy arrays; A* runs in the optional native core (free_router/native, C via ctypes)
+and falls back to an identical pure-Python search. A what-if updates capacity only for the moved parts' pads and
+rebuilds only the nets on them.
 """
 from __future__ import annotations
 
@@ -23,6 +27,7 @@ import time
 
 import numpy as np
 
+from . import native
 from .congestion import Grid, mst_edges, routing_nets
 from .model import Board
 
@@ -33,7 +38,7 @@ class GlobalRouter:
     def __init__(self, board: Board, cell: float = 50.0, via_cost: float = 4.0, plane_cost: float = 2.5,
                  plane_factor: float = 0.35, margin: int = 8, max_iters: int = 30, pres0: float = 0.6,
                  pres_mult: float = 1.6, hist_fac: float = 0.8, blk_factor: float = 0.85,
-                 wrong_way: float = 2.5, layer_dirs: dict | None = None):
+                 wrong_way: float = 2.5, layer_dirs: dict | None = None, use_native: bool | None = None):
         self.b = board
         self.cfg = dict(cell=cell, via_cost=via_cost, plane_cost=plane_cost, plane_factor=plane_factor, margin=margin,
                         max_iters=max_iters, pres0=pres0, pres_mult=pres_mult, hist_fac=hist_fac, blk_factor=blk_factor,
@@ -46,93 +51,132 @@ class GlobalRouter:
         # preferred routing direction per layer (alternating H/V); wrong-way wiring costs `wrong_way` x.
         # Without it a global router lets two nets cross on one layer for free and under-counts vias.
         self.layer_dirs = dict(layer_dirs or {l: ("H" if i % 2 == 0 else "V") for i, l in enumerate(self.layers)})
+        base = [self.cfg["plane_cost"] if l in self.plane_layers else 1.0 for l in self.layers]
+        self.lcH = [b * (1.0 if self.layer_dirs.get(l, "H") == "H" else wrong_way) for b, l in zip(base, self.layers)]
+        self.lcV = [b * (1.0 if self.layer_dirs.get(l, "V") == "V" else wrong_way) for b, l in zip(base, self.layers)]
         self.nH = self.L * self.ny * (self.nx - 1)
         self.nV = self.L * (self.ny - 1) * self.nx
         self.nC = self.ny * self.nx
-        self._build_capacity()
+        self.rnets = routing_nets(board)
+        self._init_raw()
+        self._cap_from_raw()
         self._build_nets()
         self.pres = pres0
-        self.histH = [0.0] * self.nH
-        self.histV = [0.0] * self.nV
-        self.histC = [0.0] * self.nC
-        self.occH = [0.0] * self.nH
-        self.occV = [0.0] * self.nV
-        self.occC = list(self.base_via)
-        self.routes: dict = {}   # net -> (H idx list, V idx list, via cell list, vias count, failed pins)
+        self.histH, self.histV, self.histC = np.zeros(self.nH), np.zeros(self.nV), np.zeros(self.nC)
+        self.occH, self.occV = np.zeros(self.nH), np.zeros(self.nV)
+        self.occC = self.base_via.copy()
+        self.routes: dict = {}   # net -> {H, V, C (index lists), vias, failed, cells}
         self.stats: dict = {}
+        self._base_summary = None
+        self.use_native = native.available() if use_native is None else (use_native and native.available())
+        self._astar_native = None
+        self._bind_native()
 
     # ------------------------------------------------------------------ setup
-    def _build_capacity(self):
-        b, g, cfg = self.b, self.grid, self.cfg
-        L, ny, nx = self.L, self.ny, self.nx
+    def _arrays(self):
+        return {"capH": self.capH, "capV": self.capV, "capC": self.capC, "occH": self.occH, "occV": self.occV,
+                "occC": self.occC, "histH": self.histH, "histV": self.histV, "histC": self.histC}
+
+    def _bind_native(self):
+        if not self.use_native:
+            self._astar_native = None
+            return
+        if self._astar_native is None:
+            self._astar_native = native.AStar(self.L, self.ny, self.nx, self._arrays(), self.lcH, self.lcV,
+                                              self.cfg["via_cost"])
+        else:
+            self._astar_native.rebind(self._arrays())
+
+    def _pad_terms(self, c):
+        """Per part: blockage patches [(layer, patch)], routed-pin cells [(layer, iy, ix)], plane fan-out cells."""
+        g, b = self.grid, self.b
         clr = b.rules.clearance
-        blk = np.zeros((L, ny, nx))
-        pins = np.zeros((L, ny, nx))
-        rnets = routing_nets(b)
-        for p in b.pads:
-            lays = range(L) if p.through else [i for i, l in enumerate(self.layers) if l in p.layers]
-            for li in lays:
-                g.add_rect(blk[li], p.rect(clr), 1.0)
-            if p.net in rnets:
-                iy, ix = g.idx(p.x, p.y)
-                for li in lays:
-                    pins[li, iy, ix] += 1
-        blk = np.clip(blk, 0, 1)
-        inside = g.zeros()
-        g.add_rect(inside, b.outline, 1.0)
-        inside = inside >= 0.5
-        pitch = b.rules.pitch_of("")
+        blk, pins, fan = [], [], []
+        for p in c.pads:
+            lays = range(self.L) if p.through else [i for i, l in enumerate(self.layers) if l in p.layers]
+            q = g.patch(p.rect(clr), 1.0)
+            if q is not None:
+                blk += [(li, q) for li in lays]
+            iy, ix = g.idx(p.x, p.y)
+            if p.net in self.rnets:
+                pins += [(li, iy, ix) for li in lays]
+            pl = b.planes.get(p.net)
+            if pl and not p.through and not any(l in p.layers for l in pl):
+                fan.append((iy, ix))  # each SMD pad of a plane net needs a via to reach its plane
+        return blk, pins, fan
+
+    def _apply_terms(self, terms, sign):
+        blk, pins, fan = terms
+        for li, (iy0, iy1, ix0, ix1, a) in blk:
+            self.blk_raw[li, iy0:iy1 + 1, ix0:ix1 + 1] += sign * a
+        for li, iy, ix in pins:
+            self.pins[li, iy, ix] += sign
+        for iy, ix in fan:
+            self.base[iy, ix] += sign
+
+    def _init_raw(self):
+        L, ny, nx = self.L, self.ny, self.nx
+        self.blk_raw = np.zeros((L, ny, nx))
+        self.pins = np.zeros((L, ny, nx))
+        self.base = np.zeros((ny, nx))
+        self.terms = {ref: self._pad_terms(c) for ref, c in self.b.comps.items()}
+        for t in self.terms.values():
+            self._apply_terms(t, +1)
+        inside = self.grid.zeros()
+        self.grid.add_rect(inside, self.b.outline, 1.0)
+        self.inside = inside >= 0.5
+
+    def _cap_from_raw(self):
+        g, cfg = self.grid, self.cfg
+        blk = np.clip(self.blk_raw, 0, 1)
+        inside = self.inside
+        pitch = self.b.rules.pitch_of("")
         tracks = g.cell / pitch
         lf = np.array([cfg["plane_factor"] if l in self.plane_layers else 1.0 for l in self.layers])[:, None, None]
         cc = tracks * (1 - cfg["blk_factor"] * blk) * lf
         capH = (cc[:, :, :-1] + cc[:, :, 1:]) / 2
         capV = (cc[:, :-1, :] + cc[:, 1:, :]) / 2
         # pin cells: every pin gets its own escape channel
-        pf = np.minimum(pins, tracks)
+        pf = np.minimum(np.maximum(self.pins, 0), tracks)
         capH = np.maximum(capH, np.maximum(pf[:, :, :-1], pf[:, :, 1:]))
         capV = np.maximum(capV, np.maximum(pf[:, :-1, :], pf[:, 1:, :]))
         capH = capH * (inside[None, :, :-1] & inside[None, :, 1:])
         capV = capV * (inside[None, :-1, :] & inside[None, 1:, :])
-        via_pitch = 24.0 + clr
+        via_pitch = 24.0 + self.b.rules.clearance
         vcap = (g.cell / via_pitch) ** 2 * (1 - cfg["blk_factor"] * blk.mean(axis=0))
         vcap = np.where(inside, np.maximum(vcap, 1.0), 0.0)
-        self.capH = capH.ravel().tolist()
-        self.capV = capV.ravel().tolist()
-        self.capC = vcap.ravel().tolist()
+        self.capH = np.ascontiguousarray(capH.ravel(), dtype=np.float64)
+        self.capV = np.ascontiguousarray(capV.ravel(), dtype=np.float64)
+        self.capC = np.ascontiguousarray(vcap.ravel(), dtype=np.float64)
         self.blk = blk
-        # each SMD pad of a plane net needs a via to reach its plane
-        base = np.zeros((ny, nx))
-        for net, lays in b.planes.items():
-            for p in b.nets().get(net, []):
-                if not p.through and not any(l in p.layers for l in lays):
-                    iy, ix = g.idx(p.x, p.y)
-                    base[iy, ix] += 1
-        self.base_via = base.ravel().tolist()
-        self.plane_vias = int(base.sum())
+        self.base_via = np.ascontiguousarray(np.round(self.base).ravel(), dtype=np.float64)
+        self.plane_vias = int(self.base_via.sum())
+
+    def _net_info(self, net, pads):
+        g = self.grid
+        pins, seen = [], set()
+        for p in pads:
+            iy, ix = g.idx(p.x, p.y)
+            lays = range(self.L) if p.through else [i for i, l in enumerate(self.layers) if l in p.layers]
+            acc = tuple(self.node(li, iy, ix) for li in lays)
+            if acc and acc not in seen:
+                seen.add(acc)
+                pins.append((acc, iy, ix, p.comp))
+        if len(pins) < 2:
+            return None
+        order = mst_edges([(ix, iy) for _, iy, ix, _ in pins])
+        ys = [q[1] for q in pins]
+        xs = [q[2] for q in pins]
+        return {"pins": pins, "order": order, "w": max(1.0, self.b.rules.pitch_of(net) / self.b.rules.pitch_of("")),
+                "bbox": (min(xs), min(ys), max(xs), max(ys)), "comps": {q[3] for q in pins},
+                "mst_cells": sum(abs(pins[i][2] - pins[j][2]) + abs(pins[i][1] - pins[j][1]) for i, j, _ in order)}
 
     def _build_nets(self):
-        b, g = self.b, self.grid
-        default_pitch = b.rules.pitch_of("")
         self.nets: dict = {}
-        for net, pads in routing_nets(b).items():
-            pins, seen = [], set()
-            for p in pads:
-                iy, ix = g.idx(p.x, p.y)
-                lays = range(self.L) if p.through else [i for i, l in enumerate(self.layers) if l in p.layers]
-                acc = tuple(self.node(li, iy, ix) for li in lays)
-                if acc and acc not in seen:
-                    seen.add(acc)
-                    pins.append((acc, iy, ix, p.comp))
-            if len(pins) < 2:
-                continue
-            order = mst_edges([(ix, iy) for _, iy, ix, _ in pins])
-            ys = [q[1] for q in pins]
-            xs = [q[2] for q in pins]
-            self.nets[net] = {"pins": pins, "order": order, "w": max(1.0, b.rules.pitch_of(net) / default_pitch),
-                              "bbox": (min(xs), min(ys), max(xs), max(ys)),
-                              "comps": {q[3] for q in pins},
-                              "mst_cells": sum(abs(pins[i][2] - pins[j][2]) + abs(pins[i][1] - pins[j][1])
-                                               for i, j, _ in order)}
+        for net, pads in self.rnets.items():
+            info = self._net_info(net, pads)
+            if info:
+                self.nets[net] = info
 
     # ------------------------------------------------------------------ indexing
     def node(self, l, iy, ix):
@@ -145,20 +189,23 @@ class GlobalRouter:
 
     # ------------------------------------------------------------------ search
     def _astar(self, sources, targets, goal, bbox, w):
-        """A* from any source node to any node in `targets`. Returns node path or None."""
+        """A* from any source node to any node in `targets` (a set; mirrored in the native target mask)."""
+        if self._astar_native is not None:
+            return self._astar_native(sources, goal, bbox, w, self.pres)
+        return self._astar_py(sources, targets, goal, bbox, w)
+
+    def _astar_py(self, sources, targets, goal, bbox, w):
+        """Pure-Python A*. Returns node path (target first) or None. Kept identical to frcore.c."""
         nx, ny, L = self.nx, self.ny, self.L
         nynx = nx * ny
         gx, gy = goal
         x0, y0, x1, y1 = bbox
-        capH, capV, capC = self.capH, self.capV, self.capC
-        occH, occV, occC = self.occH, self.occV, self.occC
-        hH, hV, hC = self.histH, self.histV, self.histC
+        capH, capV, capC = memoryview(self.capH), memoryview(self.capV), memoryview(self.capC)
+        occH, occV, occC = memoryview(self.occH), memoryview(self.occV), memoryview(self.occC)
+        hH, hV, hC = memoryview(self.histH), memoryview(self.histV), memoryview(self.histC)
         pres = self.pres
         via_cost = self.cfg["via_cost"]
-        ww = self.cfg["wrong_way"]
-        base = [self.cfg["plane_cost"] if l in self.plane_layers else 1.0 for l in self.layers]
-        lcH = [b * (1.0 if self.layer_dirs.get(l, "H") == "H" else ww) for b, l in zip(base, self.layers)]
-        lcV = [b * (1.0 if self.layer_dirs.get(l, "V") == "V" else ww) for b, l in zip(base, self.layers)]
+        lcH, lcV = self.lcH, self.lcV
         nH1 = nx - 1
         best = {}
         parent = {}
@@ -182,7 +229,6 @@ class GlobalRouter:
             l, r = divmod(n, nynx)
             iy, ix = divmod(r, nx)
             lh, lv = lcH[l], lcV[l]
-            # neighbours: (node, cost)
             if ix < x1:
                 e = (l * ny + iy) * nH1 + ix
                 cap = capH[e]
@@ -251,13 +297,12 @@ class GlobalRouter:
     # ------------------------------------------------------------------ net routing
     def _commit(self, net, H, V, C, sign):
         w = self.nets[net]["w"]
-        occH, occV, occC = self.occH, self.occV, self.occC
-        for e in H:
-            occH[e] += sign * w
-        for e in V:
-            occV[e] += sign * w
-        for c in C:
-            occC[c] += sign
+        if H:
+            self.occH[H] += sign * w
+        if V:
+            self.occV[V] += sign * w
+        if C:
+            self.occC[C] += sign
 
     def ripup(self, net):
         r = self.routes.pop(net, None)
@@ -271,68 +316,82 @@ class GlobalRouter:
         bx0, by0, bx1, by1 = info["bbox"]
         bbox = (max(0, bx0 - m), max(0, by0 - m), min(self.nx - 1, bx1 + m), min(self.ny - 1, by1 + m))
         tree = set(pins[0][0])
+        nat = self._astar_native
+        if nat is not None:
+            nat.target[list(tree)] = 1
         H, V, C = set(), set(), set()
         vias = 0
         failed = []
         nynx = self.nx * self.ny
-        for i, j, _ in info["order"]:
-            src, tgt = (pins[j], pins[i])  # pins[i] is already in the tree (Prim order)
-            if any(s in tree for s in src[0]):
-                continue
-            path = self._astar(src[0], tree, (tgt[2], tgt[1]), bbox, w)
-            if path is None:  # retry on the whole board
-                path = self._astar(src[0], tree, (tgt[2], tgt[1]), (0, 0, self.nx - 1, self.ny - 1), w)
-            if path is None:
-                failed.append(j)
-                continue
-            prev_via = False
-            for a, c in zip(path, path[1:]):
-                d = c - a
-                if abs(d) == nynx:
-                    C.add(a % nynx)
-                    if not prev_via:
-                        vias += 1
-                    prev_via = True
+        try:
+            for i, j, _ in info["order"]:
+                src, tgt = (pins[j], pins[i])  # pins[i] is already in the tree (Prim order)
+                if any(s in tree for s in src[0]):
+                    continue
+                path = self._astar(src[0], tree, (tgt[2], tgt[1]), bbox, w)
+                if path is None:  # retry on the whole board
+                    path = self._astar(src[0], tree, (tgt[2], tgt[1]), (0, 0, self.nx - 1, self.ny - 1), w)
+                if path is None:
+                    failed.append(j)
                     continue
                 prev_via = False
-                la, ra = divmod(a, nynx)
-                ya, xa = divmod(ra, self.nx)
-                if abs(d) == 1:
-                    H.add((la * self.ny + ya) * (self.nx - 1) + min(xa, xa + d))
-                else:
-                    step = 1 if d > 0 else -1
-                    V.add((la * (self.ny - 1) + min(ya, ya + step)) * self.nx + xa)
-            tree.update(path)
-        H, V, C = list(H), list(V), list(C)
+                for a, c in zip(path, path[1:]):
+                    d = c - a
+                    if abs(d) == nynx:
+                        C.add(a % nynx)
+                        if not prev_via:
+                            vias += 1
+                        prev_via = True
+                        continue
+                    prev_via = False
+                    la, ra = divmod(a, nynx)
+                    ya, xa = divmod(ra, self.nx)
+                    if abs(d) == 1:
+                        H.add((la * self.ny + ya) * (self.nx - 1) + min(xa, xa + d))
+                    else:
+                        step = 1 if d > 0 else -1
+                        V.add((la * (self.ny - 1) + min(ya, ya + step)) * self.nx + xa)
+                tree.update(path)
+                if nat is not None:
+                    nat.target[path] = 1
+        finally:
+            if nat is not None:
+                nat.target[list(tree)] = 0
+        H, V, C = sorted(H), sorted(V), sorted(C)
         self._commit(net, H, V, C, +1)
         self.routes[net] = {"H": H, "V": V, "C": C, "vias": vias, "failed": failed,
                             "cells": len(H) + len(V)}
 
     # ------------------------------------------------------------------ negotiation
     def overflowed(self):
-        oH = [i for i, (o, c) in enumerate(zip(self.occH, self.capH)) if o > c + 1e-9]
-        oV = [i for i, (o, c) in enumerate(zip(self.occV, self.capV)) if o > c + 1e-9]
-        oC = [i for i, (o, c, b) in enumerate(zip(self.occC, self.capC, self.base_via)) if o > max(c, b) + 1e-9]
+        oH = np.flatnonzero(self.occH > self.capH + 1e-9).tolist()
+        oV = np.flatnonzero(self.occV > self.capV + 1e-9).tolist()
+        oC = np.flatnonzero(self.occC > np.maximum(self.capC, self.base_via) + 1e-9).tolist()
         return oH, oV, oC
 
     def total_overflow(self):
         """Overflow the router could resolve (plane fanout vias above a cell's via capacity are excluded)."""
-        s = sum(max(0.0, o - c) for o, c in zip(self.occH, self.capH))
-        s += sum(max(0.0, o - c) for o, c in zip(self.occV, self.capV))
-        s += sum(max(0.0, o - max(c, b)) for o, c, b in zip(self.occC, self.capC, self.base_via))
+        s = float(np.maximum(self.occH - self.capH, 0).sum())
+        s += float(np.maximum(self.occV - self.capV, 0).sum())
+        s += float(np.maximum(self.occC - np.maximum(self.capC, self.base_via), 0).sum())
         return s
 
     def fanout_overflow(self):
         """Plane-net fanout vias that cannot fit in their gcell: a placement / pin-density problem."""
-        return sum(max(0.0, b - c) for c, b in zip(self.capC, self.base_via))
+        return float(np.maximum(self.base_via - self.capC, 0).sum())
 
     def _nets_on(self, oH, oV, oC, among=None):
-        sH, sV, sC = set(oH), set(oV), set(oC)
+        mH = np.zeros(self.nH, bool)
+        mV = np.zeros(self.nV, bool)
+        mC = np.zeros(self.nC, bool)
+        mH[oH] = True
+        mV[oV] = True
+        mC[oC] = True
         out = []
         for net, r in self.routes.items():
             if among is not None and net not in among:
                 continue
-            if sH.intersection(r["H"]) or sV.intersection(r["V"]) or sC.intersection(r["C"]):
+            if mH[r["H"]].any() or mV[r["V"]].any() or mC[r["C"]].any():
                 out.append(net)
         return out
 
@@ -343,12 +402,12 @@ class GlobalRouter:
             oH, oV, oC = self.overflowed()
             if not (oH or oV or oC):
                 break
-            for e in oH:
-                self.histH[e] += hf * (self.occH[e] - self.capH[e])
-            for e in oV:
-                self.histV[e] += hf * (self.occV[e] - self.capV[e])
-            for e in oC:
-                self.histC[e] += hf * (self.occC[e] - self.capC[e])
+            if oH:
+                self.histH[oH] += hf * (self.occH[oH] - self.capH[oH])
+            if oV:
+                self.histV[oV] += hf * (self.occV[oV] - self.capV[oV])
+            if oC:
+                self.histC[oC] += hf * (self.occC[oC] - self.capC[oC])
             self.pres *= self.cfg["pres_mult"]
             todo = self._nets_on(oH, oV, oC, among)
             if not todo:
@@ -367,8 +426,11 @@ class GlobalRouter:
             self.route_net(net)
         first = self.total_overflow()
         iters = self._negotiate(self.cfg["max_iters"])
-        self.stats = {"seconds": round(time.time() - t0, 3), "iterations": iters, "overflow_first_pass": round(first, 2)}
-        return self.summary()
+        self.stats = {"seconds": round(time.time() - t0, 3), "iterations": iters, "overflow_first_pass": round(first, 2),
+                      "native": self._astar_native is not None}
+        self._base_summary = None
+        self._base_summary = self.summary()
+        return self._base_summary
 
     # ------------------------------------------------------------------ results
     def summary(self) -> dict:
@@ -451,33 +513,60 @@ class GlobalRouter:
         return out
 
     # ------------------------------------------------------------------ what-if
-    def evaluate_moves(self, board_after: Board, moved_refs, iters: int = 3) -> dict:
-        """Re-route only nets touching moved parts on a board with those parts moved. Returns summary + deltas."""
-        base = self.summary()
-        gr = GlobalRouter.__new__(GlobalRouter)
-        gr.__dict__.update({k: v for k, v in self.__dict__.items()})
-        gr.b = board_after
-        gr._build_capacity()
-        gr._build_nets()
-        gr.histH, gr.histV, gr.histC = list(self.histH), list(self.histV), list(self.histC)
-        gr.pres = self.pres
-        gr.occH = [0.0] * gr.nH
-        gr.occV = [0.0] * gr.nV
-        gr.occC = list(gr.base_via)
-        gr.routes = {}
+    def evaluate_moves(self, board_after: Board, moved_refs, iters: int = 3, keep_router: bool = False) -> dict:
+        """Re-route only nets touching moved parts on a board with those parts moved. Returns summary + deltas.
+
+        Incremental: capacity changes only by the moved parts' pads, nets are rebuilt only where they touch a moved
+        part, and the occupancy of every other net is kept as routed."""
+        base = self._base_summary or self.summary()
         moved = set(moved_refs)
-        affected = {n for n, info in gr.nets.items() if info["comps"] & moved}
+        gr = GlobalRouter.__new__(GlobalRouter)
+        gr.__dict__.update(self.__dict__)
+        gr.b = board_after
+        gr._astar_native = None
+        gr._base_summary = None
+        # capacity: swap the moved parts' pad terms
+        gr.blk_raw, gr.pins, gr.base = self.blk_raw.copy(), self.pins.copy(), self.base.copy()
+        gr.terms = dict(self.terms)
+        for ref in moved:
+            gr._apply_terms(self.terms[ref], -1)
+            gr.terms[ref] = gr._pad_terms(board_after.comps[ref])
+            gr._apply_terms(gr.terms[ref], +1)
+        gr._cap_from_raw()
+        # nets: rebuild only those on moved parts
+        affected = {n for n, pads in self.rnets.items() if any(p.comp in moved for p in pads)}
+        gr.nets = dict(self.nets)
+        nets_after = board_after.nets()
+        for n in affected:
+            info = gr._net_info(n, nets_after.get(n, []))
+            if info:
+                gr.nets[n] = info
+            else:
+                gr.nets.pop(n, None)
+        gr.histH, gr.histV, gr.histC = self.histH.copy(), self.histV.copy(), self.histC.copy()
+        gr.pres = self.pres
+        # occupancy of the untouched nets, as routed; plane fan-out from the new pad positions
+        gr.occH, gr.occV = self.occH.copy(), self.occV.copy()
+        gr.occC = self.occC - self.base_via + gr.base_via
+        gr.routes = {}
         for net, r in self.routes.items():
-            if net in affected or net not in gr.nets:
-                continue
-            gr.routes[net] = {**r}
-            gr._commit(net, r["H"], r["V"], r["C"], +1)
-        for net in sorted(affected, key=lambda n: gr.nets[n]["mst_cells"]):
+            if net in affected:
+                w = self.nets[net]["w"]  # routes only exist for nets in self.nets
+                if r["H"]:
+                    gr.occH[r["H"]] -= w
+                if r["V"]:
+                    gr.occV[r["V"]] -= w
+                if r["C"]:
+                    gr.occC[r["C"]] -= 1
+            else:
+                gr.routes[net] = r
+        gr._bind_native()
+        for net in sorted((n for n in affected if n in gr.nets), key=lambda n: gr.nets[n]["mst_cells"]):
             gr.route_net(net)
         # let the neighbourhood re-negotiate a little
         if iters:
             near = set(affected)
-            boxes = [gr.nets[n]["bbox"] for n in affected] or []
+            boxes = [gr.nets[n]["bbox"] for n in affected if n in gr.nets]
             for net, info in gr.nets.items():
                 bx = info["bbox"]
                 if any(bx[0] <= q[2] and q[0] <= bx[2] and bx[1] <= q[3] and q[1] <= bx[3] for q in boxes):
@@ -488,4 +577,7 @@ class GlobalRouter:
                 "gr_wire_mm": round(after["wire_mm"] - base["wire_mm"], 1),
                 "gr_vias": after["vias_signal"] - base["vias_signal"],
                 "gr_failed": len(after["failed_nets"]) - len(base["failed_nets"])}
-        return {"gain": gain, "after": after, "rerouted": len(affected)}
+        out = {"gain": gain, "after": after, "rerouted": len(affected)}
+        if keep_router:
+            out["router"] = gr
+        return out

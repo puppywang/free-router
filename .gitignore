@@ -6,3 +6,5 @@ build/
 dist/
 # analysis outputs (contain board data)
 runs/
+# native core, built locally with `python -m free_router.native.build`
+free_router/native/_frcore.*

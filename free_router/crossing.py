@@ -24,10 +24,12 @@ def airwires(board: Board, nets: dict | None = None):
     return out
 
 
-def _cross_matrix(A):
-    """A: (n, 4) array of segments [x1, y1, x2, y2]. Returns boolean (n, n) proper-intersection matrix."""
+def _cross_matrix(A, B=None):
+    """A: (n, 4), B: (m, 4) arrays of segments [x1, y1, x2, y2] (B defaults to A).
+    Returns boolean (n, m) proper-intersection matrix."""
+    B = A if B is None else B
     p, q = A[:, None, :2], A[:, None, 2:]
-    r, s = A[None, :, :2], A[None, :, 2:]
+    r, s = B[None, :, :2], B[None, :, 2:]
 
     def orient(a, b, c):
         return (b[..., 0] - a[..., 0]) * (c[..., 1] - a[..., 1]) - (b[..., 1] - a[..., 1]) * (c[..., 0] - a[..., 0])

@@ -2,6 +2,8 @@
 import json
 import os
 import sys
+
+import numpy as np
 import tempfile
 import unittest
 
@@ -353,6 +355,88 @@ class TrialFeedback(unittest.TestCase):
             self.assertEqual(c["C1"]["pins"]["1"], (0.0, 20.0))
             self.assertEqual(c["C1"]["value"], "1uF")
             self.assertIn("U1", c)
+
+
+class Performance(unittest.TestCase):
+    """The fast paths must give exactly what the reference paths give."""
+
+    def _board(self):
+        rnd = __import__("random").Random(7)
+        parts = []
+        for k in range(9):
+            x, y = -600 + (k % 3) * 600, -600 + (k // 3) * 600
+            pins = [(i + 1, f"N{rnd.randrange(14)}", (-100 if i < 4 else 100), 60 - 40 * (i % 4)) for i in range(8)]
+            parts.append(comp(f"U{k}", x, y, pins, fp="SOIC", size=(160, 200), fixed=(k == 4)))
+        return board(parts, outline=(-1000, -1000, 1000, 1000), layers=("Top", "Inner1", "Bottom"),
+                     planes={"N0": ["Inner1"]})
+
+    def test_incremental_proxy_matches_full_recompute(self):
+        from free_router.congestion import Grid
+        from free_router.whatif import ProxyModel, evaluate, proxy_metrics
+        b = self._board()
+        g = Grid.for_board(b, 50)
+        pm, base = ProxyModel(b, g), proxy_metrics(b, g)
+        self.assertEqual(pm.base["crossings"], base["crossings"])
+        rnd = __import__("random").Random(1)
+        for _ in range(25):
+            refs = rnd.sample([r for r, c in b.comps.items() if not c.fixed], rnd.choice([1, 2]))
+            mv = [{"ref": r, "x": b.comps[r].x + rnd.uniform(-300, 300), "y": b.comps[r].y + rnd.uniform(-300, 300),
+                   "rot": rnd.choice([0, 90, 180, 270])} for r in refs]
+            a, c = evaluate(b, mv, g, base), pm.evaluate(mv)
+            self.assertEqual(a["gain"], c["gain"])
+            self.assertEqual(a["blocked_by"], c["blocked_by"])
+
+    def test_vectorised_legal_search_matches_brute_force(self):
+        import math
+        from free_router.placement import find_legal_near, legal, transformed
+        b = self._board()
+        c = b.comps["U1"]
+        for tx, ty, rots in ((0, 0, [0, 90]), (-600, 0, [0]), (900, 900, [90, 180])):
+            got, d = find_legal_near(b, c, tx, ty, rots, step=20.0, radius=300.0)
+            want = None
+            cands = sorted((math.hypot(i * 20.0, j * 20.0), i * 20.0, j * 20.0)
+                           for i in range(-15, 16) for j in range(-15, 16) if math.hypot(i * 20.0, j * 20.0) <= 300)
+            for dd, dx, dy in cands:
+                for r in rots:
+                    t = transformed(c, tx + dx, ty + dy, r)
+                    if legal(b, t)[0]:
+                        want = (t.x, t.y, t.rot)
+                        break
+                if want:
+                    break
+            self.assertEqual((got.x, got.y, got.rot) if got else None, want)
+
+    def test_native_router_matches_python(self):
+        from free_router import native
+        if not native.available():
+            self.skipTest("native core not built (python -m free_router.native.build)")
+        b = self._board()
+        a, c = GlobalRouter(b, use_native=False), GlobalRouter(b, use_native=True)
+        sa, sc = a.run(), c.run()
+        self.assertTrue(sc["native"])
+        for k in ("wire_mm", "vias_signal", "overflow", "failed_nets"):
+            self.assertEqual(sa[k], sc[k])
+        self.assertEqual({n: (r["H"], r["V"], r["C"]) for n, r in a.routes.items()},
+                         {n: (r["H"], r["V"], r["C"]) for n, r in c.routes.items()})
+        nb = with_moves(b, [{"ref": "U2", "x": -500, "y": -350, "rot": 90}])
+        self.assertEqual(a.evaluate_moves(nb, ["U2"])["gain"], c.evaluate_moves(nb, ["U2"])["gain"])
+
+    def test_incremental_whatif_matches_fresh_route(self):
+        b = self._board()
+        gr = GlobalRouter(b, use_native=False)
+        gr.run()
+        nb = with_moves(b, [{"ref": "U2", "x": -500, "y": -350, "rot": 90}])
+        trial = gr.evaluate_moves(nb, ["U2"], iters=0, keep_router=True)["router"]
+        fresh = GlobalRouter(nb, use_native=False)  # capacity and nets built from scratch on the moved board
+        for k in ("capH", "capV", "capC", "base_via"):
+            np.testing.assert_allclose(getattr(trial, k), getattr(fresh, k), atol=1e-9)
+        self.assertEqual({n: (i["pins"], i["order"]) for n, i in trial.nets.items()},
+                         {n: (i["pins"], i["order"]) for n, i in fresh.nets.items()})
+        # occupancy = the kept routes + the re-routed ones, nothing left over from the old positions
+        occ = np.zeros_like(trial.occH)
+        for n, r in trial.routes.items():
+            occ[r["H"]] += trial.nets[n]["w"]
+        np.testing.assert_allclose(occ, trial.occH, atol=1e-9)
 
 
 if __name__ == "__main__":

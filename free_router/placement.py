@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import math
 
+import numpy as np
+
 from .model import Board, Comp, Pad
 
 
@@ -28,7 +30,7 @@ def transformed(comp: Comp, x: float | None = None, y: float | None = None, rot:
     corners = [_rot(cx - comp.x, cy - comp.y, d) for cx in (x0, x1) for cy in (y0, y1)]
     bbox = (nx + min(c[0] for c in corners), ny + min(c[1] for c in corners),
             nx + max(c[0] for c in corners), ny + max(c[1] for c in corners))
-    return Comp(comp.ref, comp.fp, nx, ny, nr, bbox, pads, comp.fixed, comp.side)
+    return Comp(comp.ref, comp.fp, nx, ny, nr, bbox, pads, comp.fixed, comp.side, comp.value)
 
 
 def with_moves(board: Board, moves: list) -> Board:
@@ -73,26 +75,53 @@ def legal(board: Board, comp: Comp, margin: float = 8.0):
     return ok, bl
 
 
+_SPIRAL: dict = {}
+
+
+def _spiral(step: float, radius: float):
+    """Candidate offsets within radius, nearest first (ties by dx, dy): arrays d, dx, dy."""
+    key = (step, radius)
+    if key not in _SPIRAL:
+        n = int(radius // step)
+        i, j = np.meshgrid(np.arange(-n, n + 1), np.arange(-n, n + 1), indexing="ij")
+        dx, dy = (i * step).ravel().astype(float), (j * step).ravel().astype(float)
+        d = np.hypot(dx, dy)
+        keep = d <= radius
+        d, dx, dy = d[keep], dx[keep], dy[keep]
+        o = np.lexsort((dy, dx, d))
+        _SPIRAL[key] = (d[o], dx[o], dy[o])
+    return _SPIRAL[key]
+
+
 def find_legal_near(board: Board, comp: Comp, tx: float, ty: float, rots, step: float = 10.0, radius: float = 200.0,
                     margin: float = 8.0):
     """Search a legal spot for comp near (tx, ty) over the given rotations, nearest first.
 
-    Returns (Comp, distance_from_target) or (None, blockers_at_target)."""
-    cands = []
-    n = int(radius // step)
-    for i in range(-n, n + 1):
-        for j in range(-n, n + 1):
-            d = math.hypot(i * step, j * step)
-            if d <= radius:
-                cands.append((d, i * step, j * step))
-    cands.sort()
-    first_block = None
-    for d, dx, dy in cands:
-        for r in rots:
-            t = transformed(comp, tx + dx, ty + dy, r)
-            ok, bl = legal(board, t, margin)
-            if ok:
-                return t, d
-            if first_block is None:
-                first_block = bl
-    return None, first_block or []
+    Returns (Comp, distance_from_target) or (None, blockers_at_target). All candidates are checked at once against
+    every other body (vectorised); only the winner is materialised."""
+    d, dx, dy = _spiral(step, radius)
+    rots = list(rots)
+    others = [c.bbox for c in board.comps.values() if c.ref != comp.ref and c.side == comp.side]
+    O = np.asarray(others, dtype=float).reshape(-1, 4)
+    em = board.source.get("spec", {}).get("edge_margin", 40)
+    x0, y0, x1, y1 = board.outline
+    cx, cy = tx + dx, ty + dy
+    ok = np.zeros((len(d), len(rots)), bool)
+    for k, r in enumerate(rots):
+        b = transformed(comp, 0.0, 0.0, r).bbox  # bbox relative to the part origin for this rotation
+        bx0, by0, bx1, by1 = cx + b[0], cy + b[1], cx + b[2], cy + b[3]
+        inside = (bx0 >= x0 + em) & (by0 >= y0 + em) & (bx1 <= x1 - em) & (by1 <= y1 - em)
+        if len(O):
+            w = np.minimum(bx1[:, None], O[None, :, 2]) + margin - np.maximum(bx0[:, None], O[None, :, 0])
+            h = np.minimum(by1[:, None], O[None, :, 3]) + margin - np.maximum(by0[:, None], O[None, :, 1])
+            hit = ((w > 0) & (h > 0)).any(axis=1)
+        else:
+            hit = np.zeros(len(d), bool)
+        ok[:, k] = inside & ~hit
+    flat = np.flatnonzero(ok.ravel())
+    if len(flat):
+        i, k = divmod(int(flat[0]), len(rots))
+        return transformed(comp, tx + dx[i], ty + dy[i], rots[k]), float(d[i])
+    if not rots:
+        return None, []
+    return None, legal(board, transformed(comp, tx + dx[0], ty + dy[0], rots[0]), margin)[1]

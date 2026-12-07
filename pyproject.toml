@@ -17,4 +17,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["free_router"]
+packages = ["free_router", "free_router.native"]
+
+[tool.setuptools.package-data]
+"free_router.native" = ["frcore.c"]

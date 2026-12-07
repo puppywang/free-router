@@ -21,7 +21,7 @@ from .groute import GlobalRouter
 from .model import Board
 from .placement import find_legal_near, legal, transformed, with_moves
 from .semantic import crystal_analysis, decap_analysis, decap_target, diffpair_analysis, series_parts
-from .whatif import evaluate, improves, proxy_metrics
+from .whatif import ProxyModel, improves
 
 MIL2MM = 0.0254
 
@@ -79,7 +79,7 @@ class Analyzer:
         self.issues: list = []
         self.rules: list = []
         self.timing: dict = {}
-        self._base = None
+        self._proxy = None
         self.gr = None
 
     # ------------------------------------------------------------------ helpers
@@ -87,14 +87,17 @@ class Analyzer:
         self.timing[name] = round(time.time() - t0, 3)
 
     @property
+    def proxy(self) -> ProxyModel:
+        if self._proxy is None:
+            self._proxy = ProxyModel(self.b, self.grid, self.cfg["rudy_thr"], self.cfg["plane_factor"])
+        return self._proxy
+
+    @property
     def base(self):
-        if self._base is None:
-            self._base = proxy_metrics(self.b, self.grid, self.cfg["rudy_thr"], self.cfg["plane_factor"])
-        return self._base
+        return self.proxy.base
 
     def _eval(self, moves):
-        return evaluate(self.b, moves, self.grid, self.base, rudy_thr=self.cfg["rudy_thr"],
-                        plane_factor=self.cfg["plane_factor"])
+        return self.proxy.evaluate(moves)
 
     def _verify(self, moves, ev):
         """Upgrade a proxy evaluation with incremental global routing (if the global router ran)."""
@@ -230,8 +233,6 @@ class Analyzer:
             "mst_mm": _r(sum(math.hypot(a.x - c.x, a.y - c.y) for _, a, c in wires) * MIL2MM),
             "rudy_peak": _r(rudy.max(), 2), "rudy_overflow": _r(total_overflow(rudy, cfg["rudy_thr"]), 2),
         }
-        self._base = {"crossings": len(xpairs), "mst_mm": metrics["placement"]["mst_mm"],
-                      "rudy_overflow": total_overflow(rudy, cfg["rudy_thr"]), "rudy_peak": float(rudy.max())}
         self._t("placement_maps", t)
 
         gr_util = None

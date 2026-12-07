@@ -41,22 +41,38 @@ class Grid:
         return (self.x0 + ix * self.cell, self.y0 + iy * self.cell,
                 self.x0 + (ix + 1) * self.cell, self.y0 + (iy + 1) * self.cell)
 
-    def add_rect(self, m, r, value_per_area):
-        """Add value_per_area * overlap_area / cell_area to every cell overlapping rect r."""
+    def patch(self, r, value_per_area):
+        """Sparse form of add_rect: (iy0, iy1, ix0, ix1, block) or None if r misses the grid."""
         x0, y0, x1, y1 = r
         if x1 <= x0 or y1 <= y0:
-            return
-        ix0 = max(0, int((x0 - self.x0) // self.cell))
-        ix1 = min(self.nx - 1, int((x1 - self.x0) // self.cell))
-        iy0 = max(0, int((y0 - self.y0) // self.cell))
-        iy1 = min(self.ny - 1, int((y1 - self.y0) // self.cell))
+            return None
+        c = self.cell
+        ix0 = max(0, int((x0 - self.x0) // c))
+        ix1 = min(self.nx - 1, int((x1 - self.x0) // c))
+        iy0 = max(0, int((y0 - self.y0) // c))
+        iy1 = min(self.ny - 1, int((y1 - self.y0) // c))
         if ix1 < ix0 or iy1 < iy0:
-            return
-        xs = self.x0 + np.arange(ix0, ix1 + 2) * self.cell
-        ys = self.y0 + np.arange(iy0, iy1 + 2) * self.cell
-        ox = np.clip(np.minimum(xs[1:], x1) - np.maximum(xs[:-1], x0), 0, None)
-        oy = np.clip(np.minimum(ys[1:], y1) - np.maximum(ys[:-1], y0), 0, None)
-        m[iy0:iy1 + 1, ix0:ix1 + 1] += value_per_area * np.outer(oy, ox) / (self.cell * self.cell)
+            return None
+        if ix0 == ix1 and iy0 == iy1:  # common case for pads: one cell
+            ox = min(self.x0 + (ix0 + 1) * c, x1) - max(self.x0 + ix0 * c, x0)
+            oy = min(self.y0 + (iy0 + 1) * c, y1) - max(self.y0 + iy0 * c, y0)
+            return iy0, iy1, ix0, ix1, np.array([[value_per_area * max(ox, 0.0) * max(oy, 0.0) / (c * c)]])
+        xs = self.x0 + np.arange(ix0, ix1 + 2) * c
+        ys = self.y0 + np.arange(iy0, iy1 + 2) * c
+        ox = np.maximum(np.minimum(xs[1:], x1) - np.maximum(xs[:-1], x0), 0.0)
+        oy = np.maximum(np.minimum(ys[1:], y1) - np.maximum(ys[:-1], y0), 0.0)
+        return iy0, iy1, ix0, ix1, (value_per_area / (c * c)) * np.outer(oy, ox)
+
+    def add_rect(self, m, r, value_per_area):
+        """Add value_per_area * overlap_area / cell_area to every cell overlapping rect r."""
+        p = self.patch(r, value_per_area)
+        if p is not None:
+            m[p[0]:p[1] + 1, p[2]:p[3] + 1] += p[4]
+
+    @staticmethod
+    def apply(m, patches, sign=1.0):
+        for iy0, iy1, ix0, ix1, a in patches:
+            m[iy0:iy1 + 1, ix0:ix1 + 1] += sign * a
 
 
 def mst_edges(pts):
@@ -64,6 +80,8 @@ def mst_edges(pts):
     n = len(pts)
     if n < 2:
         return []
+    if n == 2:
+        return [(0, 1, math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]))]
     P = np.asarray(pts, dtype=float)
     inside = np.zeros(n, bool)
     inside[0] = True
@@ -94,12 +112,12 @@ def layer_capacity(board: Board, plane_factor: float) -> dict:
     return caps
 
 
-def net_demand_rect(board: Board, net: str, pads, cell: float):
+def net_demand_rect(board: Board, net: str, pads, cell: float, mst_len: float | None = None):
     """(rect, wire_area) for the RUDY term of one net."""
     xs = [p.x for p in pads]
     ys = [p.y for p in pads]
     x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-    length = sum(e[2] for e in mst_edges([(p.x, p.y) for p in pads]))
+    length = mst_len if mst_len is not None else sum(e[2] for e in mst_edges([(p.x, p.y) for p in pads]))
     length = max(length, (x1 - x0) + (y1 - y0) if len(pads) == 2 else length)
     # give degenerate boxes a minimum width of one routing pitch band
     half_min = max(cell / 2, board.rules.pitch_of(net))

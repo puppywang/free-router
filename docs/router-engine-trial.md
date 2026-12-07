@@ -81,9 +81,14 @@
   - 每次布线前删掉旧 SES，避免失败后导入上一次的结果。
 - **free-router**：`--tracks` 可直接读 SES 文件（`free_router/ses.py`），不导入编辑器也能做布后分析。
 
+## 跟进（2026-12-08）
+
+- MCP 已内置 Freerouting 2.6：首次使用从官方发布页下载固定版本并校验 SHA256，新增 `pcb_flow_router_setup` 和 `pcb_flow_route_dsn`（不需要编辑器，任何 DSN 都能布）。
+- Freerouting 2.1.0 jar、`RunFreerouting.java` 和 Java 探测已从 MCP 移除；`engine: "freerouting"` 现在指 2.6。
+- `pcb_flow_explore` 默认每个候选只布 1 次（2.6 不优化时结果确定，RC4 三次都是 239 个过孔）。
+
 ## 后续
 
 1. 在编辑器里用 2.6 + `solid` 布一次 RC4：导入 SES，重建铺铜，跑 DRC。重点看平面扇出过孔与铺铜的连接，以及过孔是否离焊盘太近。
 2. 视结果决定是否默认跳过缝合过孔步骤。
-3. `pcb_flow_explore` 现在每个候选布 3 次，是为了应对 2.1.0 的随机性。改用 2.6 并关闭优化后，1 次即可，可以把默认值改为按引擎决定。
-4. 查清 U1 那 4 处焊盘间距违规属于哪个封装。
+3. 查清 U1 那 4 处焊盘间距违规属于哪个封装。

@@ -168,12 +168,19 @@ def diff_reports(a: dict, b: dict) -> dict:
                 out[f"{prefix}{k}"] = v
         return out
 
+    routed_a = a["metrics"].get("routing") is not None
+    routed_b = b["metrics"].get("routing") is not None
+    comparable = routed_a == routed_b
     fa, fb = flat(a["metrics"]), flat(b["metrics"])
+    if not comparable:  # routed vs pre-route (e.g. a what-if move set): compare placement-level facts only
+        fa = {k: v for k, v in fa.items() if not k.startswith("routing.") and k != "semantic.diff_worst_skew_mm"}
+        fb = {k: v for k, v in fb.items() if not k.startswith("routing.") and k != "semantic.diff_worst_skew_mm"}
     metrics = {k: {"before": fa.get(k), "after": fb.get(k),
                    "delta": round(fb[k] - fa[k], 3) if k in fa and k in fb else None}
                for k in sorted(set(fa) | set(fb)) if fa.get(k) != fb.get(k)}
-    ka = {i.get("key") or issue_key(i): i for i in a["issues"]}
-    kb = {i.get("key") or issue_key(i): i for i in b["issues"]}
+    keep = (lambda i: True) if comparable else (lambda i: not _routing_dependent(i))
+    ka = {i.get("key") or issue_key(i): i for i in a["issues"] if keep(i)}
+    kb = {i.get("key") or issue_key(i): i for i in b["issues"] if keep(i)}
     resolved = [{"key": k, "was": ka[k]["id"], "severity": ka[k]["severity"]} for k in ka if k not in kb]
     new = [{"key": k, "id": kb[k]["id"], "severity": kb[k]["severity"]} for k in kb if k not in ka]
     changed = []
@@ -182,15 +189,24 @@ def diff_reports(a: dict, b: dict) -> dict:
         if abs(ds) >= 0.02:
             changed.append({"key": k, "id": kb[k]["id"], "before": ka[k]["severity"], "after": kb[k]["severity"], "delta": ds})
     changed.sort(key=lambda c: c["delta"])
-    sev = lambda d: round(sum(i["severity"] for i in d["issues"]), 3)
-    return {"metrics": metrics, "resolved": resolved, "new": new, "changed": changed,
-            "total_severity": {"before": sev(a), "after": sev(b), "delta": round(sev(b) - sev(a), 3)}}
+    sev = lambda d: round(sum(i["severity"] for i in d.values()), 3)
+    return {"comparable": comparable,
+            "note": None if comparable else "routed vs pre-route: routing metrics and routing-dependent issues excluded",
+            "metrics": metrics, "resolved": resolved, "new": new, "changed": changed,
+            "total_severity": {"before": sev(ka), "after": sev(kb), "delta": round(sev(kb) - sev(ka), 3)}}
+
+
+def _routing_dependent(i: dict) -> bool:
+    k = i["kind"]
+    return k in ("unrouted", "dangling_copper", "detour", "diffpair") or         (k == "congestion" and i.get("detail", {}).get("source") == "routed")
 
 
 def diff_md(dd: dict) -> str:
     L = ["# free-router diff", ""]
     t = dd["total_severity"]
     L.append(f"total severity {t['before']} → {t['after']} ({t['delta']:+})")
+    if dd.get("note"):
+        L.append(f"note: {dd['note']}")
     L.append("")
     L.append("## Metrics changed")
     for k, v in dd["metrics"].items():

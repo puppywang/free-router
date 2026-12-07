@@ -90,6 +90,19 @@ python -m unittest discover -s tests                               # 测试
 3. 运行 `free-router diff`，查看指标与问题的增减，决定保留还是回退。
 4. 满意后通过 EDA（例如 MCP 的 `pcb_flow_apply_placement` / `pcb_modify_component`）写回，再跑一次真实布线和分析。
 
+## 在 MCP 中使用（easyeda-all-in-one-mcp）
+
+MCP 提供两个工具，会自动找到已用 `pip install -e .` 安装的 free-router，或通过环境变量 `FREE_ROUTER_HOME` 指定的目录：
+
+- `pcb_flow_analyze { workDir, refresh?, preroute?, moves?, compareTo?, top?, whatif? }`
+  - 默认先从编辑器快照 `board.json`、`tracks.json` 和 `analyze.dsn` 再分析；`refresh: false` 复用 `work/` 下已有文件，不需要编辑器。
+  - 返回 `summary.md` 内容和一段 JSON 摘要；报告写到 `<workDir>/work/analysis/<时间戳>/`。
+  - 传 `moves` 只做离线试算，不写编辑器，也不会成为下一轮的对比基准。
+  - `compareTo: "previous"` 附上与上一轮**真实板状态**的差异；如果一边已布线、一边未布线，只比较布局层面的指标和问题。
+- `pcb_flow_apply_moves { workDir, moves }`：按位号把器件移到给定的 `{x, y, rot}`。会清空走线、过孔和铺铜（移动后原布线已失效），然后刷新 `board.json`。
+
+典型一轮：`pcb_flow_analyze` → 挑建议 → `pcb_flow_analyze {moves}` 试算 → `pcb_flow_apply_moves` → `pcb_flow_autoroute` → `pcb_flow_analyze {compareTo: "previous"}`。
+
 ## 阈值
 
 默认值见 `free_router/analyze.py` 中的 `DEFAULTS`。可以用 `--config cfg.json` 覆盖，也可以在 `floorplan.json` 里加 `"analysis": {...}`。常用项：

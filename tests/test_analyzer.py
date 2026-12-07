@@ -114,6 +114,16 @@ class DiffAndCli(unittest.TestCase):
         self.assertLess(dd["total_severity"]["delta"], 0)
         self.assertTrue(any(r["key"].startswith("crossing") for r in dd["resolved"]))
 
+    def test_diff_routed_vs_preroute_ignores_routing_issues(self):
+        a = comp("R1", -200, 0, [(1, "S", -20, 0), (2, "", 20, 0)])
+        c = comp("R2", 200, 0, [(1, "S", -20, 0), (2, "", 20, 0)])
+        routed = to_json(analyze(board([a, c], [Seg("S", "Top", -220, 0, -50, 0, 5)])))  # gap -> unrouted
+        pre = to_json(analyze(board([a, c])))
+        dd = diff_reports(routed, pre)
+        self.assertFalse(dd["comparable"])
+        self.assertEqual(dd["resolved"], [])  # the unrouted issue is not "resolved" by dropping the tracks
+        self.assertFalse(any(k.startswith("routing.") for k in dd["metrics"]))
+
     def test_cli_on_workdir(self):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "work"))

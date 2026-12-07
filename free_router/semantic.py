@@ -13,6 +13,11 @@ def _dist(a, b):
     return math.hypot(a.x - b.x, a.y - b.y)
 
 
+def _serves_supply(c: Comp) -> bool:
+    """Parts that can own decoupling caps: ICs, and small regulators / ICs with few pins (SOT-223 LDO, SOT-23 ...)."""
+    return c.is_ic or (len(c.pads) >= 3 and not c.is_connector and c.ref.upper().startswith(("U", "IC", "VR")))
+
+
 def _is_cap(c: Comp) -> bool:
     return c.is_two_pin and (c.ref.upper().startswith("C") or c.fp.upper().startswith("C0") or "CAP" in c.fp.upper())
 
@@ -40,15 +45,46 @@ def power_nets(board: Board) -> set:
 
 
 # --------------------------------------------------------------------------- decoupling
-def decap_pairs(board: Board) -> list:
-    """Assign every 2-pin cap between a power net and GND to an IC power pin (greedy nearest, one cap per pin
-    while pins remain). Returns [{cap, power_pad, gnd_pad, ic_pad}]."""
+_CAP_RX = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([pnuµm]?)(\d*)\s*F?", re.I)
+_CAP_MULT = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0}
+
+
+def cap_farads(value: str):
+    """'100nF' -> 1e-7, '2.2uF' -> 2.2e-6, '4u7' -> 4.7e-6, '10uF/25V' -> 1e-5; None if unparseable."""
+    m = _CAP_RX.match(value or "")
+    if not m or (not m.group(2) and "F" not in value.upper()):
+        return None
+    v = float(m.group(1))
+    if m.group(3):  # 4u7 notation
+        v = float(f"{m.group(1)}.{m.group(3)}")
+    return v * _CAP_MULT[m.group(2).lower() if m.group(2) != "µ" else "µ"]
+
+
+def _sch_dist(board: Board, cap: Comp, ic_ref: str, net: str) -> float | None:
+    """Schematic distance from a cap to the nearest pin of ic_ref on net (or to the IC origin if pins unknown)."""
+    sc, si = board.sch.get(cap.ref), board.sch.get(ic_ref)
+    if not sc or not si:
+        return None
+    nums = [p.num for p in board.comps[ic_ref].pads if p.net == net]
+    pts = [si["pins"][n] for n in nums if n in si["pins"]] or [(si["x"], si["y"])]
+    return min(math.hypot(sc["x"] - x, sc["y"] - y) for x, y in pts)
+
+
+def decap_pairs(board: Board, owners: dict | None = None, ignore=()) -> list:
+    """Assign every 2-pin cap between a power net and GND to an IC power pin.
+
+    Owner IC, in order of trust: `owners` override ({cap: "U3" | "U3.5"}), schematic proximity (the cap is drawn
+    next to the IC it serves), else the IC with the nearest same-net pin on the PCB. Within an owner, pins get one
+    cap each (nearest first) while pins remain. Returns [{cap, power_pad, gnd_pad, ic_pad, net, owner_source,
+    shared_pin, farads}].
+    """
+    owners = owners or {}
     gnds = gnd_nets(board)
     pwr = power_nets(board)
     nets = board.nets()
-    by_net: dict = {}
+    groups: dict = {}  # (net, ic) -> [(cap, pw, gd, src, fixed_pin)]
     for c in board.comps.values():
-        if not _is_cap(c):
+        if not _is_cap(c) or c.ref in ignore:
             continue
         a, b = c.pads
         if a.net in gnds and b.net and b.net not in gnds:
@@ -59,26 +95,48 @@ def decap_pairs(board: Board) -> list:
             continue
         if pw.net not in pwr:
             continue
-        by_net.setdefault(pw.net, []).append((c, pw, gd))
-    out = []
-    for net, caps in by_net.items():
-        ic_pins = [p for p in nets.get(net, []) if board.comps[p.comp].is_ic]
+        ic_pins = [p for p in nets.get(pw.net, []) if _serves_supply(board.comps[p.comp])]
         if not ic_pins:
             continue
-        pairs = sorted(((_dist(pw, ip), ci, ii) for ci, (c, pw, gd) in enumerate(caps) for ii, ip in enumerate(ic_pins)),
-                       key=lambda t: t[0])
+        ics = sorted({p.comp for p in ic_pins})
+        owner, src, pin = None, None, None
+        o = owners.get(c.ref)
+        if o:
+            ref, _, num = str(o).partition(".")
+            cand = [p for p in ic_pins if p.comp == ref and (not num or p.num == num)]
+            if cand:
+                owner, src = ref, "config"
+                pin = cand[0] if num else None
+        if owner is None and board.sch:
+            ds = [(d, ic) for ic in ics for d in [_sch_dist(board, c, ic, pw.net)] if d is not None]
+            if ds:
+                owner, src = min(ds)[1], "schematic"
+        if owner is None:
+            owner = min(ic_pins, key=lambda p: _dist(pw, p)).comp
+            src = "pcb" if len(ics) > 1 else "only_ic"
+        groups.setdefault((pw.net, owner), []).append((c, pw, gd, src, pin))
+    out = []
+    for (net, ic), caps in groups.items():
+        pins = [p for p in nets[net] if p.comp == ic]
+        pairs = sorted(((_dist(pw, ip), ci, ii) for ci, (c, pw, gd, src, fp) in enumerate(caps) if fp is None
+                        for ii, ip in enumerate(pins)), key=lambda t: t[0])
         used_c, used_p, assign = set(), set(), {}
+        for ci, (c, pw, gd, src, fp) in enumerate(caps):
+            if fp is not None:
+                assign[ci] = pins.index(fp)
+                used_c.add(ci)
+                used_p.add(assign[ci])
         for d, ci, ii in pairs:
             if ci in used_c or ii in used_p:
                 continue
             assign[ci] = ii
             used_c.add(ci)
             used_p.add(ii)
-        for ci, (c, pw, gd) in enumerate(caps):
+        for ci, (c, pw, gd, src, fp) in enumerate(caps):
             if ci not in assign:  # more caps than pins: share the nearest pin
-                assign[ci] = min(range(len(ic_pins)), key=lambda i: _dist(pw, ic_pins[i]))
-            out.append({"cap": c.ref, "power_pad": pw, "gnd_pad": gd, "ic_pad": ic_pins[assign[ci]], "net": net,
-                        "shared_pin": len(caps) > len(ic_pins)})
+                assign[ci] = min(range(len(pins)), key=lambda i: _dist(pw, pins[i]))
+            out.append({"cap": c.ref, "power_pad": pw, "gnd_pad": gd, "ic_pad": pins[assign[ci]], "net": net,
+                        "owner_source": src, "shared_pin": len(caps) > len(pins), "farads": cap_farads(c.value)})
     return out
 
 
@@ -112,12 +170,19 @@ def decap_target(board: Board, cap: Comp, ic_pad, gap: float = 25.0):
     return best, {"side": side, "target": (tx, ty), "offset": d}
 
 
-def decap_analysis(board: Board, graph=None, max_dist: float = 120.0) -> list:
+BULK_FARADS = 9.9e-6  # >= this is a bulk / reservoir cap: it only needs to be near, not at, the pin
+
+
+def decap_analysis(board: Board, graph=None, max_dist: float = 120.0, owners: dict | None = None, ignore=(),
+                   bulk_factor: float = 4.0) -> list:
     """Per cap: straight distance power-pad→IC pin, copper path (if routed), GND return stub."""
     res = []
-    for pr in decap_pairs(board):
+    for pr in decap_pairs(board, owners, ignore):
         pw, gd, ip = pr["power_pad"], pr["gnd_pad"], pr["ic_pad"]
-        r = {"cap": pr["cap"], "net": pr["net"], "ic_pin": ip.key, "dist": _dist(pw, ip), "shared_pin": pr["shared_pin"]}
+        bulk = pr["farads"] is not None and pr["farads"] >= BULK_FARADS
+        r = {"cap": pr["cap"], "net": pr["net"], "ic_pin": ip.key, "dist": _dist(pw, ip), "shared_pin": pr["shared_pin"],
+             "owner_source": pr["owner_source"], "value": board.comps[pr["cap"]].value, "bulk": bulk,
+             "limit": max_dist * (bulk_factor if bulk else 1.0)}
         if graph is not None and board.routed:
             p = graph.pad_path(pw, ip)
             r["path"] = p[0] if p else None
@@ -126,7 +191,7 @@ def decap_analysis(board: Board, graph=None, max_dist: float = 120.0) -> list:
             ic_gnd = {f"pad:{q.key}" for q in board.comps[ip.comp].pads if is_gnd(q.net)}
             g = graph.shortest(f"pad:{gd.key}", lambda n: n in gnd_planes or n in ic_gnd)
             r["gnd_stub"] = g[0] if g else None
-        r["excess"] = max(0.0, r["dist"] - max_dist)
+        r["excess"] = max(0.0, r["dist"] - r["limit"])
         res.append(r)
     return res
 
@@ -198,13 +263,37 @@ def _pt_seg(px, py, s):
     return math.hypot(px - s.x1 - t * dx, py - s.y1 - t * dy)
 
 
-def diffpair_analysis(board: Board, default_skew_mm: float = 1.0) -> list:
+_SLOW_PAIR_RX = re.compile(r"CAN|LIN|RS485|RS422|485", re.I)
+
+
+def series_parts(board: Board, net: str) -> list:
+    """2-pin parts in series on a net (one pad on net, the other on a non-GND, non-supply net)."""
+    gnds, pwr = gnd_nets(board), power_nets(board)
+    out = []
+    for p in board.nets().get(net, []):
+        c = board.comps[p.comp]
+        if c.is_two_pin:
+            other = [q for q in c.pads if q is not p][0]
+            if other.net and other.net != net and other.net not in gnds and other.net not in pwr:
+                out.append((c, p, other))
+    return out
+
+
+def diffpair_analysis(board: Board, default_skew_mm: float = 1.0, slow_skew_mm: float = 10.0) -> list:
+    """Per pair: pin adjacency, and if routed: skew, coupling, via symmetry. Budget: the pair's own max_skew_mm,
+    else slow_skew_mm for CAN / LIN / RS-485 style buses, else default_skew_mm."""
     nets = board.nets()
     out = []
     for dp in detect_diff_pairs(board):
         P, N = dp["p"], dp["n"]
+        slow = bool(_SLOW_PAIR_RX.search(P))
+        budget = dp.get("max_skew_mm", slow_skew_mm if slow else default_skew_mm)
+        comps = {p.comp for n in (P, N) for p in nets.get(n, [])}
         r = {"p": P, "n": N, "pads_p": len(nets.get(P, [])), "pads_n": len(nets.get(N, [])),
-             "max_skew_mm": dp.get("max_skew_mm", default_skew_mm)}
+             "max_skew_mm": budget, "slow_bus": slow,
+             "multidrop": len(nets.get(P, [])) > 2 or len(nets.get(N, [])) > 2,
+             # every endpoint is fixed: nothing placement can do, only routing
+             "placement_actionable": any(not board.comps[c].fixed for c in comps)}
         # pins of the pair on the same part should be adjacent
         split, conn_gap = [], []
         for c in board.comps.values():
@@ -232,7 +321,6 @@ def diffpair_analysis(board: Board, default_skew_mm: float = 1.0) -> list:
                     if others and min(_pt_seg(x, y, t) for t in others) <= gap:
                         coupled += w
             r.update({"len_p": lp, "len_n": ln, "skew": abs(lp - ln), "vias_p": vp, "vias_n": vn,
-                      "layers": sorted({s.layer for s in sp + sn}), "coupling": coupled / total if total else 0.0,
-                      "multidrop": r["pads_p"] > 2 or r["pads_n"] > 2})
+                      "layers": sorted({s.layer for s in sp + sn}), "coupling": coupled / total if total else 0.0})
         out.append(r)
     return out

@@ -49,6 +49,7 @@ class Comp:
     pads: list = field(default_factory=list)
     fixed: bool = False
     side: str = "Top"
+    value: str = ""  # e.g. "100nF" (from board.json or the schematic), "" if unknown
 
     @property
     def is_connector(self) -> bool:
@@ -115,6 +116,8 @@ class Board:
     diff_pairs: list = field(default_factory=list)  # [{"p":, "n":, "max_skew_mm":?}]
     routed: bool = False  # tracks were supplied
     source: dict = field(default_factory=dict)
+    # schematic snapshot: ref -> {"value", "x", "y", "pins": {num: (x, y)}} (any units; only proximity is used)
+    sch: dict = field(default_factory=dict)
 
     # ---- derived views -------------------------------------------------
     @property

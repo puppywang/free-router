@@ -5,6 +5,8 @@ Expected layout (as written by easyeda-all-in-one-mcp `pcb-flow`):
     <dir>/work/board.json         components + pins (required)
     <dir>/work/tracks.json        routed copper (optional -> pre-route analysis only)
     <dir>/work/route.dsn          Specctra export (optional -> exact pad shapes/layers)
+    <dir>/work/sch.json           schematic parts snapshot (optional -> component values and which IC a
+                                  decoupling cap belongs to, by schematic proximity)
 """
 from __future__ import annotations
 
@@ -59,12 +61,51 @@ def find_inputs(work: str) -> dict:
         "tracks": pick("tracks.json"),
         "floorplan": pick("floorplan.json"),
         "dsn": pick("route.dsn", "route_raw.dsn", "stitch_raw.dsn"),
+        "sch": pick("sch.json", "sch_geometry.json"),
     }
 
 
+def read_sch(path: str) -> dict:
+    """Schematic snapshot -> {ref: {"value", "x", "y", "pins": {num: (x, y)}}}.
+
+    Accepts the MCP `sch_get_components` list ([{designator, name, x, y, pins: [{num, x, y}]}]), a
+    {"parts": {ref: {..., pins: [{num, dx, dy}]}}} geometry dump (pins relative to the part), or {ref: {...}}.
+    """
+    raw = _read_json(path)
+    if isinstance(raw, dict) and isinstance(raw.get("result"), list):
+        raw = raw["result"]
+    items = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        parts = raw.get("parts", raw)
+        items = list(parts.values()) if isinstance(parts, dict) else list(parts)
+        for v in raw.values():  # stray single parts next to "parts" (e.g. a big MCU dumped separately)
+            if isinstance(v, dict) and v.get("designator") and v not in items:
+                items.append(v)
+    out = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        ref = it.get("designator") or it.get("ref")
+        if not ref or "x" not in it:
+            continue
+        x, y = float(it["x"]), float(it["y"])
+        pins = {}
+        for p in it.get("pins") or []:
+            num = str(p.get("num", p.get("number", "")))
+            if "x" in p and "y" in p:
+                pins[num] = (float(p["x"]), float(p["y"]))
+            elif "dx" in p:
+                pins[num] = (x + float(p["dx"]), y + float(p.get("dy", 0)))
+        out[ref] = {"value": str(it.get("value") or it.get("name") or ""), "x": x, "y": y, "pins": pins}
+    return out
+
+
 def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: str | None = None,
-               dsn_path: str | None = None) -> Board:
+               dsn_path: str | None = None, sch_path: str | None = None) -> Board:
     raw = _read_json(board_path)
+    sch = read_sch(sch_path) if sch_path else {}
     spec = _read_json(floorplan_path) if floorplan_path else {}
     dsn = None
     if dsn_path:
@@ -143,8 +184,9 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
                             float(w), float(h), frozenset(lays)))
         if not dsn_pins:
             _estimate_pad_sizes(pads)
+        value = str(c.get("value") or sch.get(c["des"], {}).get("value", ""))
         comps[c["des"]] = Comp(c["des"], c.get("fp", ""), float(c["x"]), float(c["y"]), float(c.get("rot", 0)),
-                               (bb["minX"], bb["minY"], bb["maxX"], bb["maxY"]), pads, c["des"] in fixed, side)
+                               (bb["minX"], bb["minY"], bb["maxX"], bb["maxY"]), pads, c["des"] in fixed, side, value)
 
     # ---- rules -----------------------------------------------------------
     rules = Rules()
@@ -182,7 +224,8 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     return Board(outline=outline, layers=layers, comps=comps, segs=segs, vias=vias, rules=rules, planes=planes,
                  diff_pairs=list(spec.get("diff_pairs", [])), routed=tracks is not None,
                  source={"board": board_path, "tracks": tracks_path, "floorplan": floorplan_path, "dsn": dsn_path,
-                         "spec": spec})
+                         "sch": sch_path, "spec": spec},
+                 sch={k: v for k, v in sch.items() if k in comps})
 
 
 def _read_json(path):
@@ -200,4 +243,4 @@ def load_workdir(work: str) -> Board:
     f = find_inputs(work)
     if not f["board"]:
         raise FileNotFoundError(f"board.json not found under {work}")
-    return load_board(f["board"], f["tracks"], f["floorplan"], f["dsn"])
+    return load_board(f["board"], f["tracks"], f["floorplan"], f["dsn"], f["sch"])

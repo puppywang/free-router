@@ -28,8 +28,9 @@ python -m unittest discover -s tests                               # 测试
 | `floorplan.json` | 建议 | 板框、固定器件、网络规则、铺铜平面（GND/电源平面），可选 `analysis` 阈值、`diff_pairs` |
 | `work/tracks.json` | 否 | 已布线的走线和过孔；没有则只做布局分析 |
 | `work/route.dsn` | 否 | Specctra 导出，提供精确焊盘尺寸和通孔/贴片层信息 |
+| `work/sch.json`（或 `sch_geometry.json`） | 建议 | 原理图器件快照：位号、值、位置、引脚位置。提供器件值（区分 2.2uF / 100nF、识别大容量电容），并按「原理图里画在哪个 IC 旁边」判断退耦电容属于谁。MCP 的 `pcb_flow_analyze` 会尽量自动导出 |
 
-也可以用 `--board/--tracks/--floorplan/--dsn` 分别指定。坐标单位为 mil，原点在板中心，y 轴向上（与 EasyEDA Pro 一致）。
+也可以用 `--board/--tracks/--floorplan/--dsn/--sch` 分别指定。坐标单位为 mil，原点在板中心，y 轴向上（与 EasyEDA Pro 一致）。
 
 ## 输出
 
@@ -65,9 +66,26 @@ python -m unittest discover -s tests                               # 测试
                               "gr_overflow", "gr_vias", "gr_wire_mm", "gr_failed"},       // 增量全局布线；负数 = 变好
                      "legal": true, "blocked_by"?, "verified_by": "proxy|global_route", "why", ...}]
   }],
-  "rules_proposed": [{"type": "near|orient|keepout|reserve_channel|diff_pair|plane_fanout", ..., "why", "issue": "DL1"}]
+  "rules_proposed": [{"type": "near|orient|keepout|reserve_channel|diff_pair|plane_fanout", ..., "why", "issue": "DL1"}],
+  "suggested_moves": [{"issue", "ref", "value", "from": {"x","y","rot"}, "to": {...}, "delta_mm", "legal", "gain",
+                       "group"?, "conflicts_with"?: ["PE1"], "depends_on"?: "U4"}],   // 所有移动建议的扁平视图
+  "bundle": {"moves": [{"ref","x","y","rot"}], "detail": [...], "skipped": [{"issue","ref","reason"}],
+             "gain": {...}, "legal": true}                                           // 推荐的一组可同时执行的移动
 }
 ```
+
+移动建议里的 `from` 是器件当前位姿；`conflicts_with` 表示同一器件在其他问题里有不同的目标；`depends_on` 表示这个目标是按某器件**当前**位姿算的（例如贴着 U4.3 的退耦电容），如果那个器件也要动，目标会失效。`group` 相同的建议要一起执行（晶振和它的负载电容）。
+
+### 推荐组合（bundle）
+
+agent 通常会跨问题挑几条一起落板。`bundle` 替它做了这一步：
+
+1. 按问题严重度轮流挑：先每个问题各取最好的一条，再取剩下的；
+2. 跳过不合法的、器件已被更高优先级建议移动的、收益抵不上布线代价的（退耦和晶振按距离缩短折算收益）；
+3. 器件和它的「锚点」可以同时入选：锚点（例如被旋转的 U4）移动后，依附它的目标（U4.3 旁的电容）跟着做刚体变换，标记 `followed`；
+4. 每加一组都对整组重新做碰撞检查，最后整组再做一次代理 + 全局布线评估，给出合并收益。
+
+`bundle.moves` 可以原样传给 `analyze --moves`、`pcb_flow_analyze {moves}` 或 `pcb_flow_apply_moves`。
 
 ### 问题类型
 
@@ -78,9 +96,9 @@ python -m unittest discover -s tests                               # 测试
 | `congestion` | 拥塞热点，`detail.source` 为 `routed`（实际铜皮）、`global`（全局布线利用率）或 `rudy`（未跑全局布线时）；按穿过的网络和区域内的器件归因 | 把责任器件移出热点；`reserve_channel` |
 | `crossing` | 飞线交叉：两个器件之间的总线「拧麻花」，或某器件交叉特别多 | 旋转；`orient` |
 | `pin_escape` | 多脚器件某一侧的扇出带被无关器件占用 | 移出扇出带；`keepout` |
-| `decap_loop` | 退耦电容离对应电源脚太远（默认 > 3.05 mm），含铜皮路径长度和过孔数 | 贴脚的合法位置及旋转；`near` |
-| `crystal` | 晶振离 MCU 时钟脚太远，负载电容离晶振太远 | 移到时钟脚旁；`near` |
-| `diffpair` | 差分对长度差、耦合率、过孔不对称、同一器件上的对脚不相邻 | `diff_pair` |
+| `decap_loop` | 退耦电容离所属 IC 的电源脚太远（默认 > 3.05 mm，≥ 10 µF 的大容量电容放宽到 4 倍），含铜皮路径长度和过孔数。所属 IC 依次按 `decap_owner` 配置、原理图邻近、PCB 上最近的同网络 IC 判断；最后一种在多个 IC 共用电源轨时只是猜测，严重度降低并在 `owner_guessed` 里列出 | 贴脚的合法位置及旋转；`near` |
+| `crystal` | 晶振离 MCU 时钟脚太远，负载电容离晶振太远 | 晶振连同负载电容整组移到时钟脚旁（`group: cluster:Y1`）；`near` |
+| `diffpair` | 差分对长度差、耦合率、过孔不对称、同一器件上的对脚不相邻、两条腿上的串联电阻没有并排。CAN/LIN/RS-485 用宽松的长度差预算（默认 10 mm），多点总线不检查长度差，端点全是固定器件时只当作布线约束（严重度 × 0.25） | 串联电阻并排、同向、焊盘顺序一致的移动；`diff_pair` |
 | `detour` | 走线长度远大于理想长度；已布线时看实际铜皮（`source: routed`），未布线时看全局布线（`source: global`） | 把器件拉向连接对象 |
 | `plane_net_traces` | 有铺铜平面的网络（GND、电源）被布成长走线，通常是自动布线器不知道这个平面，白白占用布线空间和过孔 | `routing_setup`：在 DSN 声明平面，或排除该网络、焊盘短引线加过孔打到平面；`plane_fanout` |
 
@@ -105,13 +123,15 @@ python -m unittest discover -s tests                               # 测试
 MCP 提供两个工具，会自动找到已用 `pip install -e .` 安装的 free-router，或通过环境变量 `FREE_ROUTER_HOME` 指定的目录：
 
 - `pcb_flow_analyze { workDir, refresh?, preroute?, moves?, compareTo?, top?, whatif? }`
-  - 默认先从编辑器快照 `board.json`、`tracks.json` 和 `analyze.dsn` 再分析；`refresh: false` 复用 `work/` 下已有文件，不需要编辑器。
-  - 返回 `summary.md` 内容和一段 JSON 摘要；报告写到 `<workDir>/work/analysis/<时间戳>/`。
-  - 传 `moves` 只做离线试算，不写编辑器，也不会成为下一轮的对比基准。
+  - 默认先从编辑器快照 `board.json`、`tracks.json` 和 `analyze.dsn` 再分析，并尽量导出原理图器件到 `work/sch.json`（读不到时保留已有文件，结果里的 `schSnapshot` 说明原因）；`refresh: false` 复用 `work/` 下已有文件，不需要编辑器。
+  - 返回 `summary.md` 内容和一段 JSON 摘要（含 `bundle`）；报告写到 `<workDir>/work/analysis/<时间戳>/`。
+  - 传 `moves` 只做离线试算：不写编辑器，不带旧走线，也不会成为下一轮的对比基准。
   - `compareTo: "previous"` 附上与上一轮**真实板状态**的差异；如果一边已布线、一边未布线，只比较布局层面的指标和问题。
-- `pcb_flow_apply_moves { workDir, moves }`：按位号把器件移到给定的 `{x, y, rot}`。会清空走线、过孔和铺铜（移动后原布线已失效），然后刷新 `board.json`。
+- `pcb_flow_apply_moves { workDir, moves }`：按位号把器件移到给定的 `{x, y, rot}`，省略 `rot` 时保持当前角度。会清空走线、过孔和铺铜（移动后原布线已失效），然后刷新 `board.json`。
 
-典型一轮：`pcb_flow_analyze` → 挑建议 → `pcb_flow_analyze {moves}` 试算 → `pcb_flow_apply_moves` → `pcb_flow_autoroute` → `pcb_flow_analyze {compareTo: "previous"}`。
+典型一轮：`pcb_flow_analyze` → 看 `bundle`（或自己挑建议）→ `pcb_flow_analyze {moves}` 试算 → `pcb_flow_apply_moves` → `pcb_flow_autoroute` → `pcb_flow_analyze {compareTo: "previous"}`。
+
+注意：`pcb_flow_stitch` 加完缝合过孔后会自动重建铺铜；如果是手工加过孔，记得再调一次 `pcb_flow_rebuild_pours`，否则 DRC 会报铺铜与过孔的间距错误。
 
 ## 阈值
 
@@ -121,7 +141,10 @@ MCP 提供两个工具，会自动找到已用 `pip install -e .` 安装的 free
 - `xtal_max`：mil，默认 250
 - `rudy_thr` / `routed_thr`：拥塞热点阈值，默认都是 0.6
 - `plane_factor`：平面层的走线容量，相对一个空闲层，默认 0.35
-- `diff_skew_mm`：差分对长度差阈值，默认 1.0
+- `diff_skew_mm`：差分对长度差阈值，默认 1.0；`diff_skew_slow_mm`：CAN / LIN / RS-485 对，默认 10
+- `decap_owner`：`{"C30": "U3"}` 或 `{"C30": "U3.5"}`，手工指定退耦电容属于哪个 IC（或哪个脚），优先于原理图
+- `decap_ignore`：`["C26"]`，不是退耦用途的电容（滤波、别处的储能）
+- `bundle_max`：推荐组合最多几条移动，默认 8
 - `engine`：`global`（默认）或 `proxy`
 - `gr_util_thr`：全局布线利用率热点阈值，默认 0.9
 - `gr_via_cost` / `gr_wrong_way`：过孔代价（以格长计，默认 4）和逆首选方向走线的代价倍数（默认 2.5）
@@ -152,6 +175,8 @@ gr.evaluate_moves(board_after, ["U4"])   # 增量重布，返回 gr_* 收益
 - 全局布线是格子级估计，不保证详细布线可通；狭窄区域以 `congestion`（`source: global`）的形式提示，阈值默认是利用率 0.9。
 - 代理粗筛（每个器件约 20 次全图 RUDY 与交叉计算）是目前的主要耗时，RC4 完整分析约 10 s。
 - 电源和地平面网络不参与全局布线和交叉计算，所以退耦移动的收益主要看移动前后的距离。
+- 没有原理图快照时，退耦电容的归属只能按 PCB 距离猜；共用 `+3V3` 这类电源轨的板子请提供 `work/sch.json` 或 `decap_owner`。
+- `free-router diff` 比较不同版本的报告时，只有一边才有的检查项列在 `new_checks`，不计入总严重度；两边引擎不同时，基于估计的拥塞和绕行不参与比较。
 - 平面连接按「过孔或通孔落在该网络平面层上即视为连通」近似，不检查铺铜孤岛和热焊盘。
 - 多点网络（如 CAN 总线）的差分长度差按整棵树计算，严重度已降权。
 - 只读 EasyEDA Pro 的 pcb-flow 文件格式；KiCad 读取器留到后续。

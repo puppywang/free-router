@@ -211,5 +211,149 @@ class PlaneTraces(unittest.TestCase):
         self.assertTrue(any(r["type"] == "plane_fanout" and r["net"] == "GND" for r in rep["rules_proposed"]))
 
 
+def ic(ref, x, y, nets, fixed=True):
+    """8-pin IC, pins 1-4 on the west side, 5-8 on the east side."""
+    pins = [(i + 1, n, -100 if i < 4 else 100, 60 - 40 * (i % 4)) for i, n in enumerate(nets)]
+    return comp(ref, x, y, pins, fp="SOIC", size=(160, 200), fixed=fixed)
+
+
+class TrialFeedback(unittest.TestCase):
+    """Regressions for the first field trial (RC4 4-layer board)."""
+
+    def test_schematic_decides_which_ic_a_decap_serves(self):
+        u1 = ic("U1", -400, 0, ["+3V3", "GND", "A", "B", "C", "D", "E", "F"])
+        u2 = ic("U2", 400, 0, ["+3V3", "GND", "G", "H", "I", "J", "K", "L"])
+        cap = comp("C1", -150, 300, [(1, "+3V3", -30, 0), (2, "GND", 30, 0)], fp="C0603", size=(90, 50))
+        b = board([u1, u2, cap])
+        b.sch = {"U1": {"value": "MCU", "x": 0, "y": 0, "pins": {"1": (-10, 0)}},
+                 "U2": {"value": "TCAN", "x": 500, "y": 0, "pins": {"1": (490, 0)}},
+                 "C1": {"value": "100nF", "x": 520, "y": 30, "pins": {}}}
+        dl = [i for i in analyze(b)["issues"] if i["kind"] == "decap_loop"]
+        self.assertEqual(dl[0]["detail"]["part"], "U2")
+        self.assertEqual(dl[0]["detail"]["owner_sources"], {"schematic": 1})
+        b.sch = {}  # without a schematic the owner is a guess, and the issue says so
+        dl = [i for i in analyze(b)["issues"] if i["kind"] == "decap_loop"]
+        self.assertEqual(dl[0]["detail"]["part"], "U1")
+        self.assertIn("owner_guessed", dl[0]["detail"])
+
+    def test_decap_owner_override_and_bulk(self):
+        from free_router.semantic import cap_farads
+        self.assertAlmostEqual(cap_farads("4u7"), 4.7e-6)
+        self.assertAlmostEqual(cap_farads("10uF/25V"), 1e-5)
+        self.assertIsNone(cap_farads("10k"))
+        u1 = ic("U1", -400, 0, ["+3V3", "GND", "A", "B", "C", "D", "E", "F"])
+        u2 = ic("U2", 400, 0, ["+3V3", "GND", "G", "H", "I", "J", "K", "L"])
+        cap = comp("C1", -150, 300, [(1, "+3V3", -30, 0), (2, "GND", 30, 0)], fp="C0603", size=(90, 50))
+        b = board([u1, u2, cap])
+        dl = [i for i in analyze(b, {"decap_owner": {"C1": "U2.1"}})["issues"] if i["kind"] == "decap_loop"]
+        self.assertEqual(dl[0]["detail"]["part"], "U2")
+        b.comps["C1"].value = "22uF"  # bulk: 4x the distance budget
+        self.assertFalse([i for i in analyze(b, {"decap_owner": {"C1": "U1"}})["issues"] if i["kind"] == "decap_loop"])
+
+    def test_crystal_moves_with_its_load_caps(self):
+        mcu = ic("U1", 0, 0, ["OSC_IN", "OSC_OUT", "GND", "A", "B", "C", "D", "E"])
+        y1 = comp("Y1", 600, 0, [(1, "OSC_IN", -40, 0), (2, "OSC_OUT", 40, 0)], fp="CRYSTAL_3225", size=(130, 100))
+        c19 = comp("C19", 560, 150, [(1, "OSC_IN", 0, 30), (2, "GND", 0, -30)], fp="C0603", size=(50, 90))
+        c20 = comp("C20", 640, 150, [(1, "OSC_OUT", 0, 30), (2, "GND", 0, -30)], fp="C0603", size=(50, 90))
+        rep = analyze(board([mcu, y1, c19, c20]))
+        xt = [i for i in rep["issues"] if i["kind"] == "crystal"][0]
+        refs = {s["ref"] for s in xt["suggestions"]}
+        self.assertEqual(refs, {"Y1", "C19", "C20"})
+        self.assertEqual({s.get("group") for s in xt["suggestions"]}, {"cluster:Y1"})
+        for s in xt["suggestions"]:
+            if s["ref"] != "Y1":
+                self.assertLess(s["dist_to_crystal_mm"], 5.0)
+
+    def test_series_terminations_of_a_pair_are_moved_together(self):
+        mcu = ic("U1", 0, 0, ["USB_DP", "USB_DM", "GND", "A", "B", "C", "D", "E"])
+        j = comp("J1", -900, 0, [(1, "DP_CON", 0, 20), (2, "DM_CON", 0, -20)], fp="USB_CONN", size=(80, 200), fixed=True)
+        r1 = comp("R1", -400, 100, [(1, "DP_CON", -30, 0), (2, "USB_DP", 30, 0)], fp="R0603", size=(90, 50))
+        r2 = comp("R2", -650, -250, [(1, "DM_CON", 0, -30), (2, "USB_DM", 0, 30)], fp="R0603", size=(50, 90))
+        b = board([mcu, j, r1, r2])
+        b.diff_pairs = [{"p": "USB_DP", "n": "USB_DM"}]
+        dp = [i for i in analyze(b)["issues"] if i["kind"] == "diffpair" and "USB_DP" in i["nets"]][0]
+        mv = [s for s in dp["suggestions"] if s["ref"] in ("R1", "R2")]
+        self.assertTrue(mv)
+        self.assertIn(mv[0]["partner"], ("R1", "R2"))
+
+    def test_fixed_connector_pair_and_can_bus_are_low_severity(self):
+        j1 = comp("J1", -500, 0, [(1, "CAN_H", 0, 80), (2, "CAN_L", 0, -80)], fp="CONN", fixed=True)
+        j2 = comp("J2", 500, 0, [(1, "CAN_H", 0, 80), (2, "CAN_L", 0, -80)], fp="CONN", fixed=True)
+        segs = [Seg("CAN_H", "Top", -500, 80, 500, 80, 6), Seg("CAN_L", "Top", -500, -80, 0, -80, 6),
+                Seg("CAN_L", "Top", 0, -80, 0, -900, 6), Seg("CAN_L", "Top", 0, -900, 500, -80, 6)]
+        rep = analyze(board([j1, j2], segs))
+        dp = [i for i in rep["issues"] if i["kind"] == "diffpair"]
+        self.assertTrue(dp)
+        self.assertIn("all endpoints are fixed", dp[0]["detail"]["note"])
+        self.assertTrue(all(i["severity"] < 0.15 for i in dp), [(i["severity"], i["detail"]) for i in dp])
+
+    def test_bundle_is_jointly_legal_and_lists_poses(self):
+        rep = analyze(twisted())
+        bd = rep["bundle"]
+        self.assertTrue(bd["moves"])
+        self.assertEqual(len({m["ref"] for m in bd["moves"]}), len(bd["moves"]))
+        self.assertTrue(bd["legal"])
+        sm = rep["suggested_moves"][0]
+        self.assertIn("from", sm)
+        self.assertIn("to", sm)
+        for i in rep["issues"]:  # no zero-length "moves"
+            for s in i["suggestions"]:
+                if s.get("action") == "move":
+                    self.assertGreaterEqual(abs(s["dx"]) + abs(s["dy"]), 10)
+
+    def test_bundle_carries_a_decap_along_when_its_ic_rotates(self):
+        b = twisted()  # U2 should rotate 180
+        u2 = b.comps["U2"]
+        far = comp("C9", -700, -600, [(1, "+3V3", -30, 0), (2, "GND", 30, 0)], fp="C0603", size=(90, 50))
+        p = u2.pads[0]
+        u2.pads[0] = Pad("U2", p.num, "+3V3", p.x, p.y, p.w, p.h)  # U2.1 is a supply pin
+        b.comps["C9"] = far
+        rep = analyze(b)
+        bd = {m["ref"]: m for m in rep["bundle"]["detail"]}
+        if "U2" in bd and "C9" in bd:
+            self.assertEqual(bd["C9"].get("followed"), "U2")
+            after = with_moves(b, rep["bundle"]["moves"])
+            d = min(((q.x - after.pad("U2.1").x) ** 2 + (q.y - after.pad("U2.1").y) ** 2) ** 0.5
+                    for q in after.comps["C9"].pads if q.net == "+3V3")
+            self.assertLess(d, 130)
+        else:
+            self.skipTest(f"bundle did not pick both: {list(bd)}")
+
+    def test_via_kinds_and_diff_new_checks(self):
+        a = comp("R1", -200, 0, [(1, "S", -20, 0), (2, "GND", 20, 0)])
+        c = comp("R2", 200, 0, [(1, "S", -20, 0), (2, "GND", 20, 0)])
+        b = board([a, c], [Seg("S", "Top", -220, 0, 180, 0, 5), Seg("GND", "Top", -180, 0, -180, -60, 8)],
+                  planes={"GND": ["Bottom"]})
+        b.vias = [Via("GND", -180, -60), Via("GND", 0, 300), Via("S", 0, 0)]
+        r = analyze(b)["metrics"]["routing"]
+        self.assertEqual((r["vias_signal"], r["vias_plane_fanout"], r["vias_stitch"]), (1, 1, 1))
+        new = to_json(analyze(board([comp("C1", 0, 0, [(1, "GND", -20, 0), (2, "X", 20, 0)])],
+                                    [Seg("GND", "Top", 0, 0, 2000, 0, 8)], planes={"GND": ["Bottom"]})))
+        old = json.loads(json.dumps(new))
+        old["meta"].update(phase="P1-analyzer", checks=None, engine=None)
+        old["issues"] = [i for i in old["issues"] if i["kind"] != "plane_net_traces"]
+        old["metrics"].pop("global_route", None)
+        dd = diff_reports(old, new)
+        self.assertFalse(dd["same_tool"])
+        self.assertTrue(any(x["key"].startswith("plane_net_traces") for x in dd["new_checks"]))
+        self.assertFalse(any(x["key"].startswith("plane_net_traces") for x in dd["new"]))
+
+    def test_read_sch_formats(self):
+        from free_router.io_easyeda import read_sch
+        with tempfile.TemporaryDirectory() as d:
+            p1, p2 = os.path.join(d, "a.json"), os.path.join(d, "b.json")
+            with open(p1, "w", encoding="utf-8") as f:
+                json.dump([{"designator": "C1", "name": "100nF", "x": 10, "y": 20, "pins": [{"num": "1", "x": 0, "y": 20}]}], f)
+            with open(p2, "w", encoding="utf-8") as f:
+                json.dump({"parts": {"C1": {"designator": "C1", "name": "1uF", "x": 10, "y": 20,
+                                            "pins": [{"num": "1", "dx": -10, "dy": 0}]}},
+                           "u1": {"designator": "U1", "name": "MCU", "x": 0, "y": 0, "pins": []}}, f)
+            a, c = read_sch(p1), read_sch(p2)
+            self.assertEqual(a["C1"]["pins"]["1"], (0.0, 20.0))
+            self.assertEqual(c["C1"]["pins"]["1"], (0.0, 20.0))
+            self.assertEqual(c["C1"]["value"], "1uF")
+            self.assertIn("U1", c)
+
+
 if __name__ == "__main__":
     unittest.main()

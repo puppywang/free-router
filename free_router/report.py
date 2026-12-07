@@ -86,13 +86,24 @@ def _fmt_gain(g: dict) -> str:
 def _fmt_sugg(s: dict) -> str:
     a = s.get("action")
     if a in ("move", "move_rotate"):
-        txt = f"{a} {s['ref']} → ({s['x']}, {s['y']}) rot {s['rot']}"
+        f = s.get("from")
+        src = f"({f[0]}, {f[1]}) rot {f[2]} " if f else ""
+        dmm = (s.get("dx", 0) ** 2 + s.get("dy", 0) ** 2) ** 0.5 * MIL2MM
+        txt = f"{a} {s['ref']} {src}→ ({s['x']}, {s['y']}) rot {s['rot']} ({dmm:.1f} mm)"
         extra = []
         if "dist_after_mm" in s:
             extra.append(f"dist {s.get('dist_before_mm', '?')}→{s['dist_after_mm']} mm")
+        if s.get("dist_to_crystal_mm") is not None:
+            extra.append(f"{s['dist_to_crystal_mm']} mm to crystal")
         extra.append(_fmt_gain(s.get("gain", {})))
+        if s.get("group"):
+            extra.append(f"group {s['group']}")
         if not s.get("legal", True):
             extra.append(f"BLOCKED by {s.get('blocked_by')}")
+        if s.get("conflicts_with"):
+            extra.append(f"CONFLICTS with {', '.join(s['conflicts_with'])}")
+        if s.get("depends_on"):
+            extra.append(f"assumes {s['depends_on']} stays put")
         return txt + " [" + "; ".join(e for e in extra if e) + "]"
     if a == "make_room":
         return f"make room for {s['ref']} near {s['near_pin']} (no legal spot now)"
@@ -120,7 +131,9 @@ def summary_md(d: dict, top: int = 12) -> str:
                  f"{g['overflow_via_cells']} via cells, pin-access overflow {g['overflow_fanout']}, "
                  f"failed {len(g.get('failed_nets', []))}, util peak {g['util_peak']}")
     if r:
-        L.append(f"- routing: {r['total_mm']} mm, **{r['vias']} vias**, unrouted **{r['unrouted']}**, dangling {r['dangling']}, "
+        vk = (f" ({r['vias_signal']} signal, {r['vias_plane_fanout']} plane fan-out, {r['vias_stitch']} stitching)"
+              if "vias_signal" in r else "")
+        L.append(f"- routing: {r['total_mm']} mm, **{r['vias']} vias**{vk}, unrouted **{r['unrouted']}**, dangling {r['dangling']}, "
                  f"detour p50/p90 {r['detour_p50']}/{r['detour_p90']}, copper util peak {r['routed_peak']}")
     L.append(f"- decaps: {s.get('decaps_far', 0)}/{s.get('decaps', 0)} beyond limit, median {s.get('decap_dist_p50_mm')} mm, "
              f"max {s.get('decap_dist_max_mm')} mm · crystal max {s.get('crystal_dist_max_mm')} mm · "
@@ -152,6 +165,28 @@ def summary_md(d: dict, top: int = 12) -> str:
         L.append("")
     if len(d["issues"]) > top:
         L.append(f"… {len(d['issues']) - top} more issues in report.json")
+        L.append("")
+    bd = d.get("bundle") or {}
+    if bd.get("moves"):
+        L.append(f"## Recommended bundle ({len(bd['moves'])} moves, jointly legal: {bd.get('legal')}, "
+                 f"gain {_fmt_gain(bd.get('gain') or {})})")
+        L.append("Picked greedily by issue severity, skipping conflicting, dependent, colliding or not-worth-it moves. "
+                 "Pass `moves` as-is to `analyze --moves` / `pcb_flow_analyze {moves}` / `pcb_flow_apply_moves`.")
+        L.append("")
+        for m in bd["detail"]:
+            f, t = m["from"], m["to"]
+            L.append(f"- {m['issue']} {m['ref']}{' ' + m['value'] if m.get('value') else ''}: ({f['x']}, {f['y']}, {f['rot']}°) → "
+                     f"({t['x']}, {t['y']}, {t['rot']}°), {m['delta_mm']} mm — {m['why']}")
+        L.append("")
+        L.append("```json")
+        L.append(json.dumps(bd["moves"], ensure_ascii=False))
+        L.append("```")
+        sk = {}
+        for x in bd.get("skipped", []):
+            sk.setdefault(x["reason"], []).append(f"{x['issue']}/{x['ref']}")
+        if sk:
+            L.append("Not in the bundle: " + "; ".join(f"{k}: {', '.join(v[:8])}{' …' if len(v) > 8 else ''}"
+                                                       for k, v in sk.items()))
         L.append("")
     rules = d.get("rules_proposed", [])
     if rules:
@@ -194,6 +229,11 @@ def diff_reports(a: dict, b: dict) -> dict:
     routed_a = a["metrics"].get("routing") is not None
     routed_b = b["metrics"].get("routing") is not None
     comparable = routed_a == routed_b
+    ma, mb = a.get("meta", {}), b.get("meta", {})
+    checks_a, checks_b = set(ma.get("checks") or P1_CHECKS), set(mb.get("checks") or P1_CHECKS)
+    eng_a = ma.get("engine") or ("global" if "global_route" in a["metrics"] else "proxy")
+    eng_b = mb.get("engine") or ("global" if "global_route" in b["metrics"] else "proxy")
+    same_tool = checks_a == checks_b and eng_a == eng_b
     noise = ("global_route.seconds", "global_route.iterations", "global_route.overflow_first_pass")
     fa = {k: v for k, v in flat(a["metrics"]).items() if k not in noise}
     fb = {k: v for k, v in flat(b["metrics"]).items() if k not in noise}
@@ -203,9 +243,20 @@ def diff_reports(a: dict, b: dict) -> dict:
     metrics = {k: {"before": fa.get(k), "after": fb.get(k),
                    "delta": round(fb[k] - fa[k], 3) if k in fa and k in fb else None}
                for k in sorted(set(fa) | set(fb)) if fa.get(k) != fb.get(k)}
-    keep = (lambda i: True) if comparable else (lambda i: not _routing_dependent(i))
+    keep_r = (lambda i: True) if comparable else (lambda i: not _routing_dependent(i))
+    common = checks_a & checks_b
+
+    def keep(i):
+        if i["kind"] not in common:
+            return False
+        # congestion / detour estimates come from different engines: not comparable
+        if eng_a != eng_b and i["kind"] in ("congestion", "detour") and i.get("detail", {}).get("source") != "routed":
+            return False
+        return keep_r(i)
     ka = {i.get("key") or issue_key(i): i for i in a["issues"] if keep(i)}
     kb = {i.get("key") or issue_key(i): i for i in b["issues"] if keep(i)}
+    new_checks = [{"key": i.get("key") or issue_key(i), "id": i["id"], "severity": i["severity"]}
+                  for i in b["issues"] if i["kind"] not in checks_a]
     resolved = [{"key": k, "was": ka[k]["id"], "severity": ka[k]["severity"]} for k in ka if k not in kb]
     new = [{"key": k, "id": kb[k]["id"], "severity": kb[k]["severity"]} for k in kb if k not in ka]
     changed = []
@@ -215,10 +266,21 @@ def diff_reports(a: dict, b: dict) -> dict:
             changed.append({"key": k, "id": kb[k]["id"], "before": ka[k]["severity"], "after": kb[k]["severity"], "delta": ds})
     changed.sort(key=lambda c: c["delta"])
     sev = lambda d: round(sum(i["severity"] for i in d.values()), 3)
-    return {"comparable": comparable,
-            "note": None if comparable else "routed vs pre-route: routing metrics and routing-dependent issues excluded",
-            "metrics": metrics, "resolved": resolved, "new": new, "changed": changed,
+    notes = []
+    if not comparable:
+        notes.append("routed vs pre-route: routing metrics and routing-dependent issues excluded")
+    if not same_tool:
+        notes.append(f"analyzer differs ({ma.get('phase', '?')}/{eng_a} → {mb.get('phase', '?')}/{eng_b}): issues of "
+                     "checks only one side has, and estimate-based congestion/detour, are excluded from the totals")
+    return {"comparable": comparable, "same_tool": same_tool,
+            "versions": {"before": f"{ma.get('phase')} {ma.get('version')}", "after": f"{mb.get('phase')} {mb.get('version')}"},
+            "note": "; ".join(notes) or None,
+            "metrics": metrics, "resolved": resolved, "new": new, "changed": changed, "new_checks": new_checks,
             "total_severity": {"before": sev(ka), "after": sev(kb), "delta": round(sev(kb) - sev(ka), 3)}}
+
+
+P1_CHECKS = ("unrouted", "dangling_copper", "congestion", "crossing", "pin_escape", "decap_loop", "crystal",
+             "diffpair", "detour")
 
 
 def _routing_dependent(i: dict) -> bool:
@@ -232,6 +294,8 @@ def diff_md(dd: dict) -> str:
     L = ["# free-router diff", ""]
     t = dd["total_severity"]
     L.append(f"total severity {t['before']} → {t['after']} ({t['delta']:+})")
+    if dd.get("versions"):
+        L.append(f"analyzer: {dd['versions']['before']} → {dd['versions']['after']}")
     if dd.get("note"):
         L.append(f"note: {dd['note']}")
     L.append("")
@@ -239,7 +303,7 @@ def diff_md(dd: dict) -> str:
     for k, v in dd["metrics"].items():
         dl = f" ({v['delta']:+g})" if v["delta"] is not None else ""
         L.append(f"- {k}: {v['before']} → {v['after']}{dl}")
-    for name in ("resolved", "new", "changed"):
+    for name in ("resolved", "new", "changed", "new_checks"):
         L.append("")
         L.append(f"## {name} ({len(dd[name])})")
         for x in dd[name]:

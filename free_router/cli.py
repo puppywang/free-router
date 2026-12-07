@@ -20,8 +20,8 @@ def _read_json(path):
 
 
 def cmd_analyze(a) -> int:
-    f = find_inputs(a.work) if a.work else {"board": None, "tracks": None, "floorplan": None, "dsn": None}
-    for k in ("board", "tracks", "floorplan", "dsn"):
+    f = find_inputs(a.work) if a.work else {"board": None, "tracks": None, "floorplan": None, "dsn": None, "sch": None}
+    for k in ("board", "tracks", "floorplan", "dsn", "sch"):
         v = getattr(a, k)
         if v:
             f[k] = None if v == "none" else v
@@ -35,7 +35,7 @@ def cmd_analyze(a) -> int:
         cfg["whatif"] = False
     if a.engine:
         cfg["engine"] = a.engine
-    board = load_board(f["board"], f["tracks"], f["floorplan"], f["dsn"])
+    board = load_board(f["board"], f["tracks"], f["floorplan"], f["dsn"], f["sch"])
     if a.moves:
         mv = _read_json(a.moves)
         mv = mv.get("moves", mv) if isinstance(mv, dict) else mv
@@ -60,7 +60,9 @@ def cmd_analyze(a) -> int:
     brief = {"out": out, "files": paths, "issues": len(rep["issues"]), "rules": len(rep["rules_proposed"]),
              "placement": m["placement"], "global_route": m.get("global_route"), "routing": m["routing"],
              "semantic": m["semantic"],
-             "top": [f"{i['id']} {i['kind']} {i['severity']}" for i in rep["issues"][:a.top]]}
+             "top": [f"{i['id']} {i['kind']} {i['severity']}" for i in rep["issues"][:a.top]],
+             "bundle": {k: rep["bundle"].get(k) for k in ("moves", "gain", "legal")},
+             "suggested_moves": len(rep["suggested_moves"]), "schematic": bool(board.sch)}
     if a.json:
         print(json.dumps(brief, ensure_ascii=False, default=str))
     else:
@@ -96,6 +98,7 @@ def main(argv=None) -> int:
     an.add_argument("--tracks", help="tracks.json, or 'none'")
     an.add_argument("--floorplan")
     an.add_argument("--dsn", help="Specctra DSN for exact pads, or 'none'")
+    an.add_argument("--sch", help="schematic parts snapshot (values, decap ownership), or 'none'")
     an.add_argument("--preroute", action="store_true", help="ignore tracks: placement-only analysis")
     an.add_argument("--moves", help="JSON list of {ref, x?, y?, rot?} applied before analysis (implies --preroute)")
     an.add_argument("--config", help="JSON with analyser thresholds (see analyze.DEFAULTS)")

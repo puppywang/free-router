@@ -19,8 +19,8 @@ from .crossing import airwires, crossing_summary, crossings
 from .escape import escape_analysis, outward
 from .groute import GlobalRouter
 from .model import Board
-from .placement import find_legal_near, transformed, with_moves
-from .semantic import crystal_analysis, decap_analysis, decap_target, diffpair_analysis
+from .placement import find_legal_near, legal, transformed, with_moves
+from .semantic import crystal_analysis, decap_analysis, decap_target, diffpair_analysis, series_parts
 from .whatif import evaluate, improves, proxy_metrics
 
 MIL2MM = 0.0254
@@ -38,6 +38,7 @@ DEFAULTS = {
     "escape_depth": 150.0,    # mil in front of a pin row
     "escape_min_pads": 16,
     "diff_skew_mm": 1.0,
+    "diff_skew_slow_mm": 10.0,  # CAN / LIN / RS-485 pairs (names matching CAN|LIN|RS485)
     "diff_coupling_min": 0.6,
     "whatif": True,
     "engine": "global",       # "global" = global router for congestion / detours / what-if; "proxy" = RUDY only
@@ -47,7 +48,14 @@ DEFAULTS = {
     "gr_util_thr": 0.9,       # global-route edge utilisation considered hot
     "gr_verify_top": 2,       # proxy-screened candidates per part verified by global routing
     "plane_trace_min_mm": 30.0,
+    "bundle_max": 8,          # moves in the recommended jointly-legal bundle
+    # "decap_owner": {"C30": "U3"} or {"C30": "U3.5"}  -- which IC (pin) a decoupling cap serves
+    # "decap_ignore": ["C26"]                           -- caps that are not decoupling (filters, bulk elsewhere)
 }
+
+# issue kinds this version can report (diff uses it to tell "new problem" from "new check")
+CHECKS = ("unrouted", "dangling_copper", "congestion", "crossing", "pin_escape", "decap_loop", "crystal", "diffpair",
+          "detour", "plane_net_traces")
 
 
 def _r(v, n=1):
@@ -111,7 +119,9 @@ class Analyzer:
         return cands[0]
 
     def _move_dict(self, comp, why, ev, extra=None):
-        d = {"action": "move" if comp.rot == self.b.comps[comp.ref].rot else "move_rotate", "ref": comp.ref,
+        c0 = self.b.comps[comp.ref]
+        d = {"action": "move" if comp.rot == c0.rot else "move_rotate", "ref": comp.ref,
+             "from": [round(c0.x, 1), round(c0.y, 1), round(c0.rot, 1)],
              "x": round(comp.x, 1), "y": round(comp.y, 1), "rot": round(comp.rot, 1),
              "dx": round(comp.x - self.b.comps[comp.ref].x, 1), "dy": round(comp.y - self.b.comps[comp.ref].y, 1),
              "why": why, "gain": ev["gain"], "legal": ev["legal"], "verified_by": ev.get("verified_by", "proxy")}
@@ -193,6 +203,9 @@ class Analyzer:
         return out
 
     def add(self, kind, severity, **kw):
+        # a "move" onto the part's current pose is not a suggestion
+        kw["suggestions"] = [s for s in kw.get("suggestions", [])
+                             if not (s.get("action") == "move" and math.hypot(s.get("dx", 99), s.get("dy", 99)) < 10.0)]
         issue = {"kind": kind, "severity": round(float(min(1.0, max(0.0, severity))), 3), **kw}
         self.issues.append(issue)
         return issue
@@ -248,7 +261,8 @@ class Analyzer:
             detours = self._detours(lens)
             ratios = [d["ratio"] for d in detours["all"]]
             metrics["routing"] = {
-                "segments": len(b.segs), "vias": len(b.vias), "total_mm": _r(sum(per_layer.values()) * MIL2MM),
+                "segments": len(b.segs), "vias": len(b.vias), **self._via_kinds(),
+                "total_mm": _r(sum(per_layer.values()) * MIL2MM),
                 "per_layer_mm": {k: _r(v * MIL2MM) for k, v in sorted(per_layer.items())},
                 "unrouted": len(conn["unrouted"]), "dangling": len(conn["dangling"]),
                 "detour_p50": _r(np.percentile(ratios, 50), 2) if ratios else None,
@@ -290,6 +304,9 @@ class Analyzer:
         for r in self.rules:
             iss = r.pop("_issue", None)
             r["issue"] = iss["id"] if iss else None
+        t = time.time()
+        moves, bundle = self._suggested_moves()
+        self._t("bundle", t)
         self.timing["total"] = round(time.time() - t0, 3)
         return {
             "meta": {"tool": "free-router", "version": __version__, "phase": "P2-global-route",
@@ -297,12 +314,153 @@ class Analyzer:
                      "inputs": {k: v for k, v in b.source.items() if k != "spec"}, "config": cfg,
                      "board": {"outline": _rect(b.outline), "layers": b.layers, "planes": b.planes,
                                "fixed": sorted(r for r, c in b.comps.items() if c.fixed)},
-                     "timing_s": self.timing},
+                     "timing_s": self.timing, "checks": list(CHECKS),
+                     "engine": cfg["engine"], "has_schematic": bool(b.sch)},
             "metrics": metrics,
             "issues": self.issues,
             "rules_proposed": self.rules,
+            "suggested_moves": moves,
+            "bundle": bundle,
             "_maps": {"rudy": rudy, "routed": routed_util, "global": gr_util, "grid": self.grid},
         }
+
+    def _via_kinds(self):
+        """Split routed vias: signal nets, plane-net vias with copper attached (fan-out), bare plane vias (stitching)."""
+        b = self.b
+        ends = defaultdict(list)
+        for sg in b.segs:
+            ends[sg.net] += [(sg.x1, sg.y1), (sg.x2, sg.y2)]
+        sig = fan = stitch = 0
+        for v in b.vias:
+            if not b.is_plane_net(v.net):
+                sig += 1
+                continue
+            r = v.d / 2 + 4
+            touch = any(abs(x - v.x) <= r and abs(y - v.y) <= r for x, y in ends[v.net]) or any(
+                p.net == v.net and p.rect(4)[0] <= v.x <= p.rect(4)[2] and p.rect(4)[1] <= v.y <= p.rect(4)[3]
+                for p in b.pads)
+            if touch:
+                fan += 1
+            else:
+                stitch += 1
+        return {"vias_signal": sig, "vias_plane_fanout": fan, "vias_stitch": stitch}
+
+    # ------------------------------------------------------------------ cross-issue view
+    def _worth(self, m):
+        """Benefit - routing cost of one suggestion, in 'via' units (positive = worth doing)."""
+        s, kind = m["_s"], m["kind"]
+        sc = improves(m["gain"]) if m["gain"] else 0.0
+        if s.get("dist_after_mm") is not None and s.get("dist_before_mm") is not None:
+            sc += (s["dist_before_mm"] - s["dist_after_mm"]) / (1.5 if kind == "crystal" else 5.0)
+        if "pair_gap_before_mm" in s:
+            sc += 2.0
+        if kind == "pin_escape":
+            sc += 0.5 * m["severity"]
+        return sc
+
+    def _suggested_moves(self):
+        """Flat list of every move suggestion (with from/to pose, conflicts, dependencies) and a recommended bundle:
+        a greedy, jointly legal set across issues, evaluated together."""
+        b, cfg = self.b, self.cfg
+        flat = []
+        for i in self.issues:
+            for s in i.get("suggestions", []):
+                if s.get("action") not in ("move", "move_rotate") or s.get("ref") not in b.comps:
+                    continue
+                c = b.comps[s["ref"]]
+                anchor = (s.get("near_pin") or "").split(".")[0] or s.get("partner")
+                flat.append({"issue": i["id"], "kind": i["kind"], "severity": i["severity"], "ref": s["ref"],
+                             "value": c.value or None,
+                             "from": {"x": round(c.x, 1), "y": round(c.y, 1), "rot": round(c.rot, 1)},
+                             "to": {"x": s["x"], "y": s["y"], "rot": s["rot"]},
+                             "delta_mm": _r(math.hypot(s["dx"], s["dy"]) * MIL2MM, 2), "legal": s["legal"],
+                             "gain": s["gain"], "why": s["why"], "group": s.get("group"),
+                             "anchor": anchor if anchor in b.comps and anchor != s["ref"] else None, "_s": s})
+        by_ref = defaultdict(list)
+        for m in flat:
+            by_ref[m["ref"]].append(m)
+        for m in flat:
+            other = sorted({o["issue"] for o in by_ref[m["ref"]] if o is not m and (
+                abs(o["to"]["x"] - m["to"]["x"]) > 1 or abs(o["to"]["y"] - m["to"]["y"]) > 1
+                or o["to"]["rot"] != m["to"]["rot"])})
+            if other:
+                m["conflicts_with"] = m["_s"]["conflicts_with"] = other
+            if m["anchor"] and m["anchor"] in by_ref:
+                # computed against the anchor's current pose: stale if the anchor is moved too
+                m["depends_on"] = m["_s"]["depends_on"] = m["anchor"]
+        # units: a group (crystal + load caps) is all-or-nothing
+        units, seen = [], {}
+        for m in flat:
+            k = m["group"] or f"{m['issue']}:{m['ref']}"
+            if k not in seen:
+                seen[k] = len(units)
+                units.append([])
+            units[seen[k]].append(m)
+        # round-robin: the best unit of every issue (by severity) first, then the rest
+        units.sort(key=lambda u: (-u[0]["severity"], -self._worth(u[0])))
+        rank, first, rest = Counter(), [], []
+        for u in units:
+            (first if rank[u[0]["issue"]] == 0 else rest).append(u)
+            rank[u[0]["issue"]] += 1
+        units = first + rest
+        def follow(to, anchor_ref, anchor_to):
+            """Carry a target placed next to anchor_ref along with the anchor's move (rigid transform)."""
+            a0 = b.comps[anchor_ref]
+            dr = (anchor_to["rot"] - a0.rot) % 360
+            ca, sa = math.cos(math.radians(dr)), math.sin(math.radians(dr))
+            vx, vy = to["x"] - a0.x, to["y"] - a0.y
+            return {"x": round(anchor_to["x"] + vx * ca - vy * sa, 1), "y": round(anchor_to["y"] + vx * sa + vy * ca, 1),
+                    "rot": round((to["rot"] + dr) % 360, 1)}
+
+        chosen, skipped, used = [], [], {}
+        for u in units:
+            refs = [m["ref"] for m in u]
+            reason = None
+            if len(chosen) + len(u) > cfg["bundle_max"]:
+                reason = "bundle full"
+            elif not all(m["legal"] for m in u):
+                reason = "not legal on its own"
+            elif any(r in used for r in refs):
+                reason = "part already moved by a higher-priority suggestion"
+            elif self._worth(u[0]) <= 0:
+                reason = "routing cost exceeds the benefit"
+            else:
+                # targets: own anchors already moved by the bundle -> follow them; chosen parts anchored to a part
+                # this unit moves -> they follow it (IC first, then its caps, whatever order they were picked in)
+                tos = {m["ref"]: (follow(m["to"], m["anchor"], used[m["anchor"]]) if m.get("anchor") in used
+                                  else dict(m["to"])) for m in u}
+                upd = {c["ref"]: follow(c["to0"], c["anchor"], tos[c["anchor"]]) for c in chosen
+                       if c.get("anchor") in tos}
+                new_pose = {**{c["ref"]: c["to"] for c in chosen}, **upd, **tos}
+                trial = with_moves(b, [{"ref": r, **t} for r, t in new_pose.items()])
+                bad = {r: legal(trial, trial.comps[r])[1] for r in new_pose if not legal(trial, trial.comps[r])[0]}
+                if bad:
+                    reason = f"collides with other bundle moves: {bad}"
+                else:
+                    for c in chosen:
+                        if c["ref"] in upd:
+                            c["to"] = upd[c["ref"]]
+                            c["followed"] = c["anchor"]
+                    for m in u:
+                        e = {**m, "to0": dict(m["to"]), "to": tos[m["ref"]]}
+                        if tos[m["ref"]] != m["to"]:
+                            e["followed"] = m["anchor"]
+                        chosen.append(e)
+                        used[m["ref"]] = tos[m["ref"]]
+            if reason:
+                skipped += [{"issue": m["issue"], "ref": m["ref"], "reason": reason} for m in u]
+        for c in chosen:
+            if c.get("followed"):
+                c["why"] += f" (target carried along with {c['followed']}'s move)"
+        bundle = {"moves": [{"ref": m["ref"], **m["to"]} for m in chosen],
+                  "detail": [{k: v for k, v in m.items() if not k.startswith("_") and k != "to0"} for m in chosen],
+                  "skipped": skipped, "gain": None}
+        if chosen and cfg["whatif"]:
+            mv = bundle["moves"]
+            ev = self._verify(mv, self._eval(mv))
+            bundle.update(gain=ev["gain"], legal=ev["legal"], blocked_by=ev["blocked_by"] or None,
+                          verified_by=ev.get("verified_by", "proxy"))
+        return [{k: v for k, v in m.items() if not k.startswith("_")} for m in flat], bundle
 
     # ------------------------------------------------------------------ routing-based issues
     def _issues_connectivity(self, conn):
@@ -560,7 +718,8 @@ class Analyzer:
     # ------------------------------------------------------------------ semantic
     def _issues_decaps(self, graph):
         cfg = self.cfg
-        res = decap_analysis(self.b, graph, cfg["decap_max"])
+        res = decap_analysis(self.b, graph, cfg["decap_max"], owners=cfg.get("decap_owner"),
+                             ignore=set(cfg.get("decap_ignore", ())))
         out = {"decaps": len(res), "decaps_far": sum(1 for r in res if r["excess"] > 0),
                "decap_dist_p50_mm": _r(np.percentile([r["dist"] for r in res], 50) * MIL2MM, 2) if res else None,
                "decap_dist_max_mm": _r(max((r["dist"] for r in res), default=0) * MIL2MM, 2)}
@@ -606,18 +765,27 @@ class Analyzer:
                 batch = {"moves": len(moves), "gain": ev["gain"], "legal": ev["legal"],
                          "verified_by": ev.get("verified_by", "proxy")}
             excess = sum(r["excess"] for r in rows)
-            self.add("decap_loop", min(1.0, excess / (cfg["decap_max"] * 6)), nets=sorted({r["net"] for r in rows}),
+            # an owner guessed from PCB proximity among several ICs on the same rail may simply be wrong
+            guessed = [r["cap"] for r in rows if r["owner_source"] == "pcb"]
+            sev = min(1.0, excess / (cfg["decap_max"] * 6)) * (1.0 - 0.4 * len(guessed) / len(rows))
+            det = {"part": ic, "caps_far": len(rows), "limit_mm": _r(cfg["decap_max"] * MIL2MM, 2),
+                   "owner_sources": dict(Counter(r["owner_source"] for r in rows)), "batch_gain": batch}
+            if guessed:
+                det["owner_guessed"] = guessed
+                det["note"] = ("owner of these caps guessed from PCB proximity (several ICs share the rail); give "
+                               "a schematic snapshot (work/sch.json) or analysis.decap_owner to make it reliable")
+            self.add("decap_loop", sev, nets=sorted({r["net"] for r in rows}),
                      region=_rect(self.b.comps[ic].bbox),
                      blame=[{"ref": r["cap"], "score": round(r["excess"] / excess, 3) if excess else 0,
-                             "why": f"{r['dist'] * MIL2MM:.1f} mm from {r['ic_pin']} ({r['net']})"
+                             "why": (f"{r['value']} " if r["value"] else "") + ("bulk, " if r["bulk"] else "")
+                                    + f"{r['dist'] * MIL2MM:.1f} mm from {r['ic_pin']} ({r['net']})"
                                     + (f", copper path {r['path'] * MIL2MM:.1f} mm/{r['path_vias']} vias"
-                                       if r.get("path") is not None else "")} for r in rows],
-                     detail={"part": ic, "caps_far": len(rows), "limit_mm": _r(cfg["decap_max"] * MIL2MM, 2),
-                             "batch_gain": batch},
-                     suggestions=final)
+                                       if r.get("path") is not None else "")
+                                    + f"; owner by {r['owner_source']}"} for r in rows],
+                     detail=det, suggestions=final)
             for r in rows:
                 self.rule(**{"type": "near", "ref": r["cap"], "pin": r["ic_pin"],
-                                   "max_mil": cfg["decap_max"], "why": f"decoupling for {r['ic_pin']} ({r['net']})"})
+                                   "max_mil": round(r["limit"], 1), "why": f"decoupling for {r['ic_pin']} ({r['net']})"})
         return out
 
     def _issues_crystals(self):
@@ -641,14 +809,44 @@ class Analyzer:
                 half = max(c.bbox[2] - c.bbox[0], c.bbox[3] - c.bbox[1]) / 2
                 tx, ty = mx + ox * (pw + 60 + half), my + oy * (pw + 60 + half)
                 t, _ = find_legal_near(self.b, c, tx, ty, [c.rot, (c.rot + 90) % 360], step=10.0, radius=250.0)
-                if t is not None:
+                if t is not None and (abs(t.x - c.x) > 0.5 or abs(t.y - c.y) > 0.5 or t.rot != c.rot):
+                    group = f"cluster:{xt}"
                     mv = [{"ref": xt, "x": t.x, "y": t.y, "rot": t.rot}]
-                    ev = self._verify(mv, self._eval(mv))
                     new_d = max(min(math.hypot(p.x - q.x, p.y - q.y) for p in t.pads if p.net == r["net"])
                                 for r in rows for q in [self.b.pad(r["ic_pin"])])
-                    sugg.append(self._move_dict(t, f"crystal next to {', '.join(r['ic_pin'] for r in rows)}", ev,
-                                                {"dist_before_mm": _r(max(r["dist"] for r in rows) * MIL2MM, 2),
-                                                 "dist_after_mm": _r(new_d * MIL2MM, 2)}))
+                    extra = {"dist_before_mm": _r(max(r["dist"] for r in rows) * MIL2MM, 2),
+                             "dist_after_mm": _r(new_d * MIL2MM, 2), "group": group}
+                    # the load caps travel with the crystal: same offset, rotated with it
+                    work = with_moves(self.b, mv)
+                    dr = (t.rot - c.rot) % 360
+                    ca, sa = math.cos(math.radians(dr)), math.sin(math.radians(dr))
+                    cap_moves = []
+                    for x in sorted({x for r in rows for x, _ in r["load_caps"]}):
+                        lc = work.comps[x]
+                        if lc.fixed:
+                            continue
+                        vx, vy = lc.x - c.x, lc.y - c.y
+                        tx2, ty2 = t.x + vx * ca - vy * sa, t.y + vx * sa + vy * ca
+                        r2 = (lc.rot + dr) % 360
+                        t2, _ = find_legal_near(work, lc, tx2, ty2, [r2, (r2 + 180) % 360], step=10.0, radius=150.0)
+                        if t2 is None:
+                            continue
+                        cap_moves.append((t2, {"ref": x, "x": t2.x, "y": t2.y, "rot": t2.rot}))
+                        work = with_moves(work, [cap_moves[-1][1]])
+                    allmv = mv + [m for _, m in cap_moves]
+                    ev = self._verify(allmv, self._eval(allmv))
+                    if cap_moves:
+                        extra["group_moves"] = len(allmv)
+                    sugg.append(self._move_dict(t, f"crystal next to {', '.join(r['ic_pin'] for r in rows)}"
+                                                + (" (move together with its load caps)" if cap_moves else ""),
+                                                ev, extra))
+                    for t2, m in cap_moves:
+                        xt_pads = [p for p in work.comps[xt].pads if p.net]
+                        d2 = min(math.hypot(p.x - q.x, p.y - q.y) for p in t2.pads for q in xt_pads if p.net == q.net) \
+                            if any(p.net == q.net for p in t2.pads for q in xt_pads) else None
+                        sugg.append(self._move_dict(t2, f"load cap follows {xt}", ev,
+                                                    {"group": group, "dist_to_crystal_mm": _r(d2 * MIL2MM, 2)
+                                                     if d2 is not None else None}))
             worst = max(r["dist"] for r in rows)
             loads = sorted({(x, _r(d * MIL2MM, 2)) for r in rows for x, d in r["load_caps"]})
             self.add("crystal", min(1.0, 0.3 + max(r["excess"] for r in rows) / 250),
@@ -665,22 +863,70 @@ class Analyzer:
         return {"crystals": len(by_x),
                 "crystal_dist_max_mm": _r(max((r["dist"] for r in res), default=0) * MIL2MM, 2)}
 
+    def _pair_series_moves(self, P, N):
+        """A pair with one series part on each leg (e.g. 22R USB terminations): put them side by side, parallel,
+        with matching pad order. Returns at most one verified suggestion (the better of moving either part)."""
+        sp, sn = series_parts(self.b, P), series_parts(self.b, N)
+        if len(sp) != 1 or len(sn) != 1:
+            return []
+        (cp, pp, op), (cn, pn, on) = sp[0], sn[0]
+        gap_before = math.hypot(cp.x - cn.x, cp.y - cn.y)
+        thick = lambda c: min(c.bbox[2] - c.bbox[0], c.bbox[3] - c.bbox[1])
+        parallel = round((cp.rot - cn.rot) % 180) == 0
+        if parallel and gap_before <= (thick(cp) + thick(cn)) / 2 + 25:
+            return []
+        best = None
+        for mover, mpad, anchor, apad, aother in ((cp, pp, cn, pn, on), (cn, pn, cp, pp, op)):
+            if mover.fixed:
+                continue
+            ax, ay = aother.x - apad.x, aother.y - apad.y
+            L = math.hypot(ax, ay) or 1.0
+            px, py = -ay / L, ax / L
+            off = (thick(mover) + thick(anchor)) / 2 + 12
+            for sgn in (1, -1):
+                tx, ty = anchor.x + sgn * px * off, anchor.y + sgn * py * off
+                rots = [anchor.rot % 360, (anchor.rot + 180) % 360]
+
+                def order_err(r, tx=tx, ty=ty, mover=mover, mpad=mpad, apad=apad):
+                    t = transformed(mover, tx, ty, r)
+                    q = [x for x in t.pads if x.num == mpad.num][0]
+                    return math.hypot(q.x - apad.x, q.y - apad.y)
+                rots.sort(key=order_err)
+                t, _ = find_legal_near(self.b, mover, tx, ty, rots[:1], step=10.0, radius=80.0)
+                if t is None:
+                    continue
+                mv = [{"ref": mover.ref, "x": t.x, "y": t.y, "rot": t.rot}]
+                ev = self._verify(mv, self._eval(mv)) if self.cfg["whatif"] else {"gain": {}, "legal": True, "blocked_by": {}}
+                score = improves(ev["gain"]) if ev["gain"] else 0.0
+                if best is None or score > best[0]:
+                    best = (score, t, ev, anchor.ref)
+        if best is None:
+            return []
+        return [self._move_dict(best[1], f"series part beside {best[3]}: parallel, same pad order", best[2],
+                                {"partner": best[3], "pair_gap_before_mm": _r(gap_before * MIL2MM, 2)})]
+
     def _issues_diffpairs(self):
         cfg = self.cfg
-        res = diffpair_analysis(self.b, cfg["diff_skew_mm"])
+        res = diffpair_analysis(self.b, cfg["diff_skew_mm"], cfg["diff_skew_slow_mm"])
         worst = 0.0
         for r in res:
             problems, sev = [], 0.0
             if r["split_pins"]:
                 problems.append("pair pins not adjacent on " + ", ".join(f"{c} ({d * MIL2MM:.1f} mm)" for c, d in r["split_pins"]))
                 sev = max(sev, 0.5)
+            sug = self._pair_series_moves(r["p"], r["n"])
+            if sug and sug[0].get("pair_gap_before_mm", 0) > 2.5:
+                problems.append(f"series parts {sug[0]['ref']}/{sug[0]['partner']} are "
+                                f"{sug[0]['pair_gap_before_mm']} mm apart or not parallel")
+                sev = max(sev, 0.5)
             if self.b.routed and "skew" in r:
                 skew_mm = r["skew"] * MIL2MM
-                worst = max(worst, skew_mm)
                 factor = 0.4 if r["multidrop"] else 1.0
-                if skew_mm > r["max_skew_mm"]:
-                    problems.append(f"length skew {skew_mm:.2f} mm > {r['max_skew_mm']} mm"
-                                    + (" (multi-drop: tree length)" if r["multidrop"] else ""))
+                if not r["multidrop"]:
+                    worst = max(worst, skew_mm)
+                if skew_mm > r["max_skew_mm"] and not r["multidrop"]:
+                    # tree length of a multi-drop bus (CAN with stubs / split termination) is not a skew
+                    problems.append(f"length skew {skew_mm:.2f} mm > {r['max_skew_mm']} mm")
                     sev = max(sev, factor * min(1.0, 0.3 + skew_mm / (10 * r["max_skew_mm"])))
                 if (r["len_p"] + r["len_n"]) * MIL2MM > 10 and r["coupling"] < cfg["diff_coupling_min"]:
                     problems.append(f"only {r['coupling']:.0%} of length is coupled")
@@ -700,11 +946,16 @@ class Analyzer:
             if r["connector_pin_gap"]:
                 det["connector_pin_gap_mm"] = [(c, _r(d * MIL2MM, 2)) for c, d in r["connector_pin_gap"]]
                 sev *= 0.6  # coupling is limited by the connector pinout
+            if not r["placement_actionable"]:
+                sev *= 0.25
+                det["note"] = "all endpoints are fixed: a routing constraint, not a placement problem"
+            if r["slow_bus"]:
+                sev *= 0.5
             det["problems"] = problems
             self.add("diffpair", sev, nets=[r["p"], r["n"]],
                      region=_rect((min(p.x for p in pads), min(p.y for p in pads), max(p.x for p in pads), max(p.y for p in pads))),
                      blame=[{"ref": c, "score": round(1 / len(comps), 3), "why": "pair endpoint"} for c in comps],
-                     detail=det, suggestions=[])
+                     detail=det, suggestions=sug)
             self.rule(**{"type": "diff_pair", "p": r["p"], "n": r["n"], "same_layer": True,
                                "max_skew_mm": r["max_skew_mm"], "why": "; ".join(problems)})
         return {"diff_pairs": len(res), "diff_worst_skew_mm": _r(worst, 2)}

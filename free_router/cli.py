@@ -456,7 +456,8 @@ def cmd_rules_gen(a) -> int:
         for kind, what, new in result["added"]:
             print(f"- 新增 {kind} {what}: {json.dumps(new, ensure_ascii=False)}")
         for kind, what, old, new in result["changed"]:
-            print(f"- 覆盖 {kind} {what}: {json.dumps(old, ensure_ascii=False)} → {json.dumps(new, ensure_ascii=False)}")
+            shown = {k: ("（删除）" if v is None else v) for k, v in new.items()}
+            print(f"- 覆盖 {kind} {what}: {json.dumps(old, ensure_ascii=False)} → {json.dumps(shown, ensure_ascii=False)}")
         for kind, what, old, new in result["kept"]:
             print(f"- 保留手工值 {kind} {what}: {json.dumps(old, ensure_ascii=False)}（建议 {json.dumps(new, ensure_ascii=False)}，"
                   f"要替换加 --overwrite）")

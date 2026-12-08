@@ -201,6 +201,7 @@ free-router rules gen --case rc4 --floorplan runs/x/floorplan.json --apply  # �
 
 - 外层边耦合微带线，参考面是相邻层。单线 Z0 用 Hammerstad–Jensen 公式（含铜厚修正），耦合用 IPC-2141A 近似：Zdiff = 2·Z0·(1 − 0.48·e^(−0.96·s/h))。
 - 没算阻焊，阻焊会让阻抗低几欧。误差约 ±10%，够用来选线宽；下单做阻抗控制时以板厂计算器为准。
+- 只跑 USB 全速（12 Mbit/s，例如 MCU 内置 PHY）时阻抗不关键，可写 `"rules_gen": {"uncontrolled": ["usb"]}`，按默认线宽布。RC4 上 11 mil 的 USB 线让布线分变差约 9 分（见路线图「第 3 步：自动规则」），而 Freerouting 并不会把两条线并排布，宽线换不来阻抗。
 - 间隙先取默认间距：算出的线宽太细就放宽间隙，比焊盘宽就收窄间隙（最小 3.5 mil）。还不行就按焊盘宽度取，并注明阻抗会偏高。
 - 叠层：`floorplan.json` 的 `"stackup"`，没有时 4 层板用 JLC04161H-7628（外层到 L2 0.2104 mm，εr 4.4，外层 1 oz，内层 0.5 oz），2 层板用 1.6 mm FR4（εr 4.6）。2 层板参考面太远，报告会提示做不了阻抗。
 

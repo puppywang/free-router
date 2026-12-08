@@ -172,6 +172,10 @@ class Generate(unittest.TestCase):
         self.assertFalse(can["controlled"])
         self.assertIsNone(can["gap"])
         self.assertEqual(can["max_skew_mm"], 10.0)  # same budgets as semantic.diffpair_analysis
+        g = ar.generate(b, {"net_rules": {"default": {"width": 5, "clearance": 6}},
+                            "rules_gen": {"uncontrolled": ["usb"]}})
+        usb = {p["p"]: p for p in g["pairs"]}["USB_DP"]
+        self.assertEqual((usb["controlled"], usb["width"], usb["gap"], usb["max_skew_mm"]), (False, 5, None, 1.0))
 
     def test_apply_never_overwrites_silently(self):
         b = supply_board()
@@ -195,6 +199,15 @@ class Generate(unittest.TestCase):
         self.assertTrue(res["changed"])
         res = ar.apply(spec, ar.generate(b, spec))  # idempotent
         self.assertEqual((res["added"], res["changed"], res["kept"]), ([], [], []))
+        spec["rules_gen"]["uncontrolled"] = ["usb"]  # the pair drops impedance control: geometry keys go too
+        res = ar.apply(spec, ar.generate(b, spec))
+        self.assertIn("width_mil", spec["diff_pairs"][0])
+        self.assertTrue(res["kept"])
+        ar.apply(spec, ar.generate(b, spec), overwrite=True)
+        dp = spec["diff_pairs"][0]
+        self.assertNotIn("width_mil", dp)
+        self.assertNotIn("gap_mil", dp)
+        self.assertIs(dp["impedance_controlled"], False)
 
 
 def _board_json(b: Board) -> dict:

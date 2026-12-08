@@ -28,7 +28,7 @@ import math
 import re
 
 from .model import Board, Comp, is_gnd
-from .semantic import _is_cap, detect_diff_pairs, gnd_nets, power_nets
+from .semantic import _SLOW_PAIR_RX, _is_cap, detect_diff_pairs, gnd_nets, power_nets
 
 MIL_MM = 0.0254
 OZ_MIL = 1.378  # 1 oz/ft^2 copper = 35 um
@@ -47,6 +47,7 @@ DEFAULTS = {
     "unknown_ic_a": 0.05,
     "drop_pct": 3.0,         # IR-drop budget on a rail (percent of its voltage), along the farthest pad
     "currents": {},          # net -> amps, overrides the estimate
+    "uncontrolled": [],      # pair types routed without impedance control, e.g. ["usb"] for USB full speed
 }
 
 # ------------------------------------------------------------------------------------------------- stackups
@@ -775,7 +776,11 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
     for dp in detect_diff_pairs(board):
         P, N = dp["p"], dp["n"]
         key, zd, crit, what = pair_type(P, N)
-        slow = not crit
+        relaxed = crit and key in (opts.get("uncontrolled") or ())
+        if relaxed:
+            crit = False
+        # the same budget semantic.diffpair_analysis uses (slow by name: CAN / LIN / RS-485)
+        slow = bool(_SLOW_PAIR_RX.search(P))
         skew = dp.get("max_skew_mm", acfg["diff_skew_slow_mm"] if slow else acfg["diff_skew_mm"])
         entry = {"p": P, "n": N, "type": key, "what": what, "impedance_ohm": zd, "controlled": crit,
                  "max_skew_mm": skew, "existing": fp_pairs.get(frozenset((P, N)))}
@@ -786,7 +791,10 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
         lims = [pad_limit(board, n, dflt["clearance"]) for n in (P, N)]
         lims = [x for x in lims if x[0] is not None]
         lim = min(lims) if lims else (None, None)
-        if not crit:
+        if relaxed:
+            entry.update({"width": dflt["width"], "gap": None,
+                          "note": f"rules_gen.uncontrolled 含 {key}：不做阻抗控制，用默认线宽，两线尽量并行、等长"})
+        elif not crit:
             entry.update({"width": dflt["width"], "gap": None,
                           "note": "慢速总线（≤1 Mbit/s 量级），阻抗不关键：用默认线宽，两线尽量并行、等长"})
         else:
@@ -805,6 +813,9 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
                 w = math.floor(lim[0] * 2) / 2
                 g["zdiff"] = diff_microstrip_z(w, g["gap"], g["h_mil"], g["t_mil"], g["er"])
                 g["width"] = w
+            if key == "usb":
+                notes.append("只跑全速（12 Mbit/s，例如 MCU 内置 PHY）时阻抗不关键，可在 rules_gen.uncontrolled 写 usb，"
+                             "省下布线空间")
             if len(board.layers) <= 2:
                 notes.append("2 层板参考平面在底层（约 1.5 mm），微带差分线很宽也不准；USB 全速可接受，"
                              "高速信号建议 4 层板")
@@ -867,13 +878,21 @@ def apply(spec: dict, gen: dict, overwrite: bool = False) -> dict:
         diff = {k: v for k, v in new.items() if k not in ("p", "n") and old.get(k) != v}
         missing = {k: v for k, v in diff.items() if k not in old}
         clash = {k: v for k, v in diff.items() if k in old}
+        # geometry keys the suggestion no longer has (a pair that became uncontrolled, or the reverse): a clash
+        stale = {k: None for k in ("width_mil", "gap_mil", "impedance_controlled") if k in old and k not in new}
+        if stale:
+            clash.update(stale)
+            missing = {k: v for k, v in missing.items() if k not in ("width_mil", "gap_mil", "impedance_controlled")}
         if missing:
             old.update(missing)
             added.append(("diff_pairs", f"{p['p']}/{p['n']}", missing))
         if clash:
             if overwrite:
                 before = {k: old[k] for k in clash}
-                old.update(clash)
+                old.update({k: v for k, v in clash.items() if v is not None})
+                for k in stale:
+                    old.pop(k, None)
+                old.update({k: v for k, v in diff.items() if k not in old})  # held back above
                 changed.append(("diff_pairs", f"{p['p']}/{p['n']}", before, clash))
             else:
                 kept.append(("diff_pairs", f"{p['p']}/{p['n']}", {k: old[k] for k in clash}, clash))

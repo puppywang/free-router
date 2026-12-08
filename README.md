@@ -403,6 +403,10 @@ free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/ro
   - `FREEROUTING_CLI` 也可以指向一个 `.jar`（例如自己编译的 Freerouting 分支），这时用 `java -jar` 运行。
   - Java 取 `FREEROUTING_JAVA`（java 可执行文件或 JDK 目录），没有就用 PATH 上的 `java`。Freerouting 2.6 要 Java 25。
   - `FREEROUTING_JAVA_OPTS` 里的 JVM 参数（空格分隔，如 `-Xmx4g`）放在 `-jar` 前面。
+  - 自己的分支也可以编成原生 exe（分支仓库的 `scripts/build/free-router-native-windows.cmd`），直接让 `FREEROUTING_CLI` 指向它。
+- Freerouting 用 bench 自己的用户数据目录：`FREEROUTING__USER_DATA_PATH`，默认是系统临时目录下的 `free-router-freerouting`，不读写 `%APPDATA%\freerouting\freerouting.json`。
+  - 原因：版本号不同的 Freerouting 启动时会重写那个文件并清空 router 段，之后本机所有 Freerouting 的结果都会变。
+  - bench 固定传 `automatic_neckdown=false`、`fanout.enabled=false`、`max_threads=1`（后两项原来只写在用户文件里）。
 - 每块板都有硬超时，超时后连同子进程一起结束。
 - `--set KEY=VALUE` 原样传给 Freerouting，作为 `--router.KEY=VALUE`。可调的项见 `%APPDATA%\freerouting\freerouting.json` 的 `router` 部分，例如：
   - `scoring.via_costs`、`scoring.plane_via_costs`、`scoring.start_ripup_costs`；

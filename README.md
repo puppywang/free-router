@@ -19,6 +19,7 @@ free-router analyze --work <dir> --engine proxy --out runs/r3     # 不跑全局
 free-router diff runs/r1 runs/r2                                   # 两轮对比：指标变化、已解决、新增、加重
 free-router rules accept --report runs/r1 --ids R1 R3 --floorplan <dir>/floorplan.json  # 采纳规则，写成约束
 free-router rules check --work <dir>                               # 列出违反的约束
+free-router rules gen --work <dir> [--apply]                       # 按电流和阻抗生成网络规则（线宽、间距、差分对）
 free-router analyze --work <dir> --history history.json --out runs/r4  # 跳过试过且无效的移动
 free-router si --work <dir> [--ses work/route.ses]                 # 布线后的信号完整性检查（中文报告）
 python -m unittest discover -s tests                               # 测试
@@ -154,6 +155,70 @@ free-router rules check --work <dir> [--moves moves.json] [--json]              
 | `diff_pair`、`plane_fanout` | 同提出时 | 布线规则，不算布局违反；报告的 `constraints.routing_rules` 原样列出，留给布线设置使用 |
 
 固定器件不算违反者（谁也挪不动它），只在 `fixed_inside` 里列出。
+
+## 自动网络规则（rules gen）
+
+新板子不用再手写 `net_rules`：按电源上挂的器件估电流，算线宽；按差分对类型定目标阻抗，算线宽和间隙。
+
+```powershell
+free-router rules gen --work <dir>                                  # 只出报告（中文表格），不写文件
+free-router rules gen --work <dir> --apply                          # 写进 floorplan.json（先备份 .bak）
+free-router rules gen --work <dir> --apply --overwrite              # 连手工值一起替换
+free-router rules gen --case rc4 --floorplan runs/x/floorplan.json --apply  # 评测集的板子：写到副本里
+```
+
+报告每行一个网络：类别、估计电流和理由、建议线宽/间距、现有手工值、差别。`--json` 输出同样内容。
+
+**电源线宽**
+
+1. 分类：地（GND…）、电源（名字像电源，或挂了两个以上对地电容），以及经功率二极管、磁珠、电感、保险丝、≤1 Ω 电阻和电源相连的网络（如经二极管并入 12 V 的 `IGN_12`、开关节点）。
+2. 每条电源的电流 = 挂在上面的负载 + 经它供电的下游电源。
+   - 器件按型号查表，取正常工作的上限，例如 STM32H7 0.4 A、CAN 收发器 75 mA、ESD 器件 0。认不出的 IC 按 50 mA。
+   - 多电源器件：管脚最多的那路算全额，其他路算 20%。
+   - 电阻按 V/R；线性稳压器输入电流等于输出电流；开关稳压器按功率折算（效率 0.85）。
+   - 稳压器的额定电流是上限（AMS1117 1 A，K7805M-1000 1 A …）。
+   - 连接器：没有稳压器供电的网络，连接器是输入；同一网络上还有别的连接器，算直通到板外，按 0.5 A，只算在本网络。有稳压器供电的网络，连接器算供到板外，按 0.5 A（调试口按 50 mA）。
+   - 只接一个 IC 和电容的网络（VCAP、VDD33USB 这类内部稳压去耦脚）算 0。
+3. 线宽按 IPC-2221：外层 k = 0.048，温升 10°C，铜厚取叠层（默认外层 1 oz）。有可布线的内层时也按内层算，取较宽的。
+   - 再按最远焊盘的距离查压降（默认不超过电压的 3%）。
+   - 下限是默认线宽，上限 40 mil（再宽应铺铜）。
+   - 不能超过网络上最窄焊盘能引出的宽度：焊盘短边，且离相邻焊盘留够间距。超过时报出是哪个焊盘。
+4. 有平面的网络（`pours`）：电流走平面，走线只是扇出短线，按单个贴片焊盘的最大电流算；通孔焊盘直接连平面，不算。
+5. 间距：默认间距和 IPC-2221 B2（外层、无涂覆）按电压要求的间距取大。30 V 以下只要 0.1 mm，默认值总是够。
+
+电流估计不准时，在 `floorplan.json` 里指定：
+
+```jsonc
+"rules_gen": {"currents": {"+12V_RAW": 2.0}, "offboard_a": 0.5, "temp_rise_c": 10, "max_width_mil": 40, "drop_pct": 3}
+```
+
+**差分对**
+
+| 类型（按网络名） | 目标阻抗 | 处理 |
+|---|---|---|
+| USB | 90 Ω | 算线宽和间隙 |
+| 以太网、LVDS / MIPI、HDMI | 100 Ω | 算线宽和间隙 |
+| PCIe | 85 Ω | 算线宽和间隙 |
+| CAN、RS-485 / 422 | 120 Ω | 慢速总线，阻抗不关键：默认线宽，只写长度差预算 |
+
+- 外层边耦合微带线，参考面是相邻层。单线 Z0 用 Hammerstad–Jensen 公式（含铜厚修正），耦合用 IPC-2141A 近似：Zdiff = 2·Z0·(1 − 0.48·e^(−0.96·s/h))。
+- 没算阻焊，阻焊会让阻抗低几欧。误差约 ±10%，够用来选线宽；下单做阻抗控制时以板厂计算器为准。
+- 只跑 USB 全速（12 Mbit/s，例如 MCU 内置 PHY）时阻抗不关键，可写 `"rules_gen": {"uncontrolled": ["usb"]}`，按默认线宽布。RC4 上 11 mil 的 USB 线让布线分变差约 9 分（见路线图「第 3 步：自动规则」），而 Freerouting 并不会把两条线并排布，宽线换不来阻抗。
+- 间隙先取默认间距：算出的线宽太细就放宽间隙，比焊盘宽就收窄间隙（最小 3.5 mil）。还不行就按焊盘宽度取，并注明阻抗会偏高。
+- 叠层：`floorplan.json` 的 `"stackup"`，没有时 4 层板用 JLC04161H-7628（外层到 L2 0.2104 mm，εr 4.4，外层 1 oz，内层 0.5 oz），2 层板用 1.6 mm FR4（εr 4.6）。2 层板参考面太远，报告会提示做不了阻抗。
+
+```jsonc
+"stackup": {"dielectric_mm": 0.2104, "er": 4.4, "outer_oz": 1, "inner_oz": 0.5}
+```
+
+- 长度差预算和分析器一致：慢速总线用 `diff_skew_slow_mm`（默认 10 mm），其他用 `diff_skew_mm`（默认 1 mm）。
+
+**写入（`--apply`）**
+
+- `net_rules`：只给没有条目的网络加；和默认值一样的不写。已有手工值时只在报告里列出建议，加 `--overwrite` 才替换。
+- `diff_pairs`：加 `impedance_ohm`、`max_skew_mm`，受控阻抗的对再加 `width_mil`、`gap_mil`；慢速总线加 `impedance_controlled: false`。已有条目只补缺的字段。
+- 文件的键顺序、缩进、换行符不变，先写 `.bak`。评测集（`--case`）的板子是冻结的，必须用 `--floorplan` 指定副本。
+- MCP 的 `dsn_prep.py` 读这些字段：差分对两条网络用 `width_mil`（`net_rules` 里单独写的优先）；`gap_mil` 和普通间距不同时，写成 Freerouting 认识的 `(class_class (classes P N) (rule (clearance gap (type wire_wire))))`。Freerouting 2.6 不会把差分对并排布，这条规则只保证 P、N 之间不小于这个间距。
 
 分析器怎么用约束：
 

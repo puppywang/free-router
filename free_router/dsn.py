@@ -7,13 +7,22 @@ from __future__ import annotations
 import math
 import re
 
-_TOKEN = re.compile(r'\(|\)|"[^"]*"|[^\s()"]+')
+_TOKEN = re.compile(r'\s*(\(|\)|"[^"]*"|[^\s()"]+)')
 
 
 def parse_sexpr(text: str):
     stack: list = [[]]
-    for m in _TOKEN.finditer(text):
-        t = m.group(0)
+    pos = 0
+    while True:
+        m = _TOKEN.match(text, pos)
+        if not m:
+            break
+        t = m.group(1)
+        pos = m.end()
+        if t.startswith('"') and stack[-1] and stack[-1][-1] == "string_quote":
+            stack[-1].append('"')  # (string_quote ") declares the quote character: a lone token, not a string
+            pos = m.start(1) + 1
+            continue
         if t == "(":
             stack.append([])
         elif t == ")":

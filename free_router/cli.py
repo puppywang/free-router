@@ -275,6 +275,12 @@ def _kv(items):
     return out
 
 
+def _critical_arg(p):
+    p.add_argument("--critical-first", nargs="?", const="p2p", choices=("p2p", "all"),
+                   help="route the differential pairs alone first (several tries, best kept), lock them, then "
+                        "route the rest; p2p (default) = two-pad pairs, all = multi-drop buses too")
+
+
 def cmd_bench(a) -> int:
     from . import bench
     if a.bench_cmd == "compare":
@@ -303,7 +309,8 @@ def cmd_bench(a) -> int:
     if a.bench_cmd == "sweep":
         grid = bench.parse_grid(a.grid)
         opts = {k: v for k, v in {"planes": a.planes, "passes": a.passes, "timeout_s": a.timeout,
-                                  "params": _kv(a.set) or None}.items() if v is not None}
+                                  "params": _kv(a.set) or None, "critical_first": a.critical_first}.items()
+                if v is not None}
         out = a.out or os.path.join("runs", "sweep-" + time.strftime("%Y%m%d-%H%M%S"))
         n = len(bench.combos(grid, a.mode))
         print(f"sweep -> {out}: {n} combinations", flush=True)
@@ -324,7 +331,8 @@ def cmd_bench(a) -> int:
             print(f"{r['name']}: {r['status']}" + (f" -> {r['dir']}" if r.get("dir") else ""))
         return 0
     opts = {k: v for k, v in {"planes": a.planes, "passes": a.passes, "timeout_s": a.timeout,
-                              "optimize": a.optimize or None, "params": _kv(a.set) or None}.items() if v is not None}
+                              "optimize": a.optimize or None, "params": _kv(a.set) or None,
+                              "critical_first": a.critical_first}.items() if v is not None}
     out = a.out or os.path.join("runs", "bench-" + time.strftime("%Y%m%d-%H%M%S"))
 
     def progress(r):
@@ -528,6 +536,7 @@ def main(argv=None) -> int:
             p.add_argument("--set", action="append", metavar="KEY=VALUE",
                            help="Freerouting router setting, passed as --router.KEY=VALUE (e.g. scoring.via_costs=30)")
             p.add_argument("--jobs", type=int, default=1, help="cases routed in parallel")
+            _critical_arg(p)
         p.set_defaults(fn=cmd_bench)
     p = bsub.add_parser("sweep", help="route every case under every combination of router settings")
     p.add_argument("--cases", default=os.path.join("bench", "cases.local.json"))
@@ -542,6 +551,7 @@ def main(argv=None) -> int:
     p.add_argument("--timeout", type=int)
     p.add_argument("--jobs", type=int, default=4, help="routes in parallel")
     p.add_argument("--out")
+    _critical_arg(p)
     p.set_defaults(fn=cmd_bench)
     p = bsub.add_parser("calib", help="rank placement variants by the global router and by Freerouting; correlate")
     p.add_argument("--cases", default=os.path.join("bench", "cases.local.json"))

@@ -131,6 +131,11 @@ MCP 提供两个工具，会自动找到已用 `pip install -e .` 安装的 free
 
 典型一轮：`pcb_flow_analyze` → 看 `bundle`（或自己挑建议）→ `pcb_flow_analyze {moves}` 试算 → `pcb_flow_apply_moves` → `pcb_flow_autoroute` → `pcb_flow_analyze {compareTo: "previous"}`。
 
+布局优化和验证（见下文「布局优化」，要几分钟，异步运行，超时后连同 Freerouting 子进程一起结束）：
+
+- `pcb_flow_optimize { workDir, refresh?, maxMoves?, iters?, chains?, finalists?, seeds?, lock?, moveUi?, timeoutSec? }`：返回 `summary.md`、`bestMoves`（总体最好）和 `bestMovesSmall`（移动数不超过 `maxMoves` 里最好），结果写到 `<workDir>/work/optimize/<时间戳>/`。
+- `pcb_flow_verify_moves { workDir, candidates: {name: moves}, refresh?, seeds?, timeoutSec? }`：把给定的移动集合和当前布局一起多种子布线比较。分析器的推荐方案在应用前宜先这样验证（第 2a、2b 步实测它在 RC4 上会让布线变差）。
+
 注意：`pcb_flow_stitch` 加完缝合过孔后会自动重建铺铜；如果是手工加过孔，记得再调一次 `pcb_flow_rebuild_pours`，否则 DRC 会报铺铜与过孔的间距错误。
 
 ## 阈值
@@ -255,8 +260,41 @@ free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/ro
   - 差分对：长度差、P/N 过孔数、耦合比例。
 - **综合分**：越低越好，权重在 `bench.WEIGHTS`。综合分只用来排序，比较时看逐项变化；`summary.md` 里变差的项加粗。
 
+## 布局优化（optimize / verify）
+
+自动搜索更好的布局，并用 Freerouting 实际布线验证。全程不需要编辑器，也不改板子，只输出移动清单。
+
+```powershell
+free-router optimize --case rc4 --out runs/opt-rc4                     # 评测集里冻结的板子
+free-router optimize --work <pcb_work> --dsn-prep <dsn_prep.py> --out runs/opt-x   # 工作目录里的当前板子
+free-router verify --case rc4 --moves a.json b.json --out runs/verify-x            # 只验证给定的移动集合
+```
+
+分三步：
+
+| 步骤 | 做什么 | 每个候选耗时 |
+|---|---|---|
+| 1. 搜索 | 模拟退火，代价是快速代理指标：0.05 × 最小生成树线长（mm）+ 0.3 × 飞线交叉数。8 条链并行，一半不限移动数，一半最多移动 `--max-moves`（默认 8）个器件 | 毫秒级 / 步 |
+| 2. 粗筛 | 对每个候选算全局布线估计 `route_cost`；估计比原布局至少好 `--min-gain`（默认 3）分的，每组取前 `--finalists`（默认 2）个 | 约 1 s |
+| 3. 精评 | 原布局、入围候选和分析器自己的推荐方案，各用 `--seeds`（默认 4）个布线顺序跑 Freerouting，比较布线分均值 | 约 1 min / 次布线 |
+
+- 快速代理在第 2a 步的数据上排序能力和完整估计相当（RC4 / H723 的 Spearman 0.78 / 0.83，完整估计 0.79 / 0.83），而单次评估只要约 0.4 ms。
+- **判定**：候选的布线分均值要比原布局低超过 `--tie`（默认 5，约等于布线顺序带来的波动）才算「更好」；门槛通过率不能下降，布线前的焊盘间距冲突不能增加；如果布线更好但差分对那部分变差超过阈值，也否决。
+- **输出**：`summary.md`、`optimize.json`；有胜者时写 `best_moves.json`（总体最好）和 `best_moves_small.json`（移动数不超过上限里最好）。格式是 `[{ref, x, y, rot}]`，可直接交给 MCP 的 `pcb_flow_apply_moves`。
+- **不会动的器件**：floorplan 里的固定器件；连接器；按键、LED、安装孔、测试点这类位置由外壳或用户决定的器件（`--move-ui` / `--move-connectors` 放开）；`--lock` 和 floorplan 的 `"optimize": {"lock": [...], "free": [...]}` 可以增减。
+- **电气保护（守护距离）**：下面这些距离不许比现在更远，也不许超过规则上限（取两者中较大的）。
+  - 去耦电容到它所属的 IC 电源脚；
+  - 晶振到时钟脚、负载电容到晶振；
+  - TVS / ESD 二极管到它保护的连接器脚；
+  - 电感到它连接的 IC 脚；
+  - 差分对两条腿上的串联元件之间。
+- 器件间距按 floorplan 的 `clearance`（与 MCP 的布局器一致）。
+
+在 RC4 / H723 上的结果见 [docs/roadmap.md](docs/roadmap.md) 的「第 2b 步结果」。
+
 ## 已知局限
 
+- 布局优化只看「好不好布线」和上面列出的几类电气距离。散热、电磁兼容、装配方向、功能分区、丝印这些它不知道。大范围重排（几十个器件）要先人工或 agent 审一遍，再导入编辑器跑 DRC。
 - 布前估计（`route_cost`）只校准过两块同家族的 4 层板，而且这些变体都没有拥塞，所以「能否预测布不通」还没有验证过。
 - 全局布线是格子级估计，不保证详细布线可通；狭窄区域以 `congestion`（`source: global`）的形式提示，阈值默认是利用率 0.9。
 - 上千网络的大板整板全局布线需要数秒（见上表）。进一步提速要换算法：先做 FastRoute 式的模式布线（L/Z 形），只在拥塞区域做迷宫搜索；整网布线和协商循环也下沉到 C；多网络并行。这些会改变结果，留作后续。

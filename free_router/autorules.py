@@ -28,7 +28,7 @@ import math
 import re
 
 from .model import Board, Comp, is_gnd
-from .semantic import _SLOW_PAIR_RX, _is_cap, detect_diff_pairs, gnd_nets, power_nets
+from .semantic import _is_cap, detect_diff_pairs, gnd_nets, pair_speed, power_nets
 
 MIL_MM = 0.0254
 OZ_MIL = 1.378  # 1 oz/ft^2 copper = 35 um
@@ -776,13 +776,15 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
     for dp in detect_diff_pairs(board):
         P, N = dp["p"], dp["n"]
         key, zd, crit, what = pair_type(P, N)
+        speed = pair_speed(board, dp)
         relaxed = crit and key in (opts.get("uncontrolled") or ())
-        if relaxed:
+        fs_usb = crit and key == "usb" and speed == "fs"
+        if relaxed or fs_usb:
             crit = False
-        # the same budget semantic.diffpair_analysis uses (slow by name: CAN / LIN / RS-485)
-        slow = bool(_SLOW_PAIR_RX.search(P))
+        # the same budget semantic.diffpair_analysis uses (slow: CAN / LIN / RS-485, USB full speed)
+        slow = speed != "hs"
         skew = dp.get("max_skew_mm", acfg["diff_skew_slow_mm"] if slow else acfg["diff_skew_mm"])
-        entry = {"p": P, "n": N, "type": key, "what": what, "impedance_ohm": zd, "controlled": crit,
+        entry = {"p": P, "n": N, "type": key, "what": what, "speed": speed, "impedance_ohm": zd, "controlled": crit,
                  "max_skew_mm": skew, "existing": fp_pairs.get(frozenset((P, N)))}
         if zd is None:
             entry["note"] = "不是差分对"
@@ -794,6 +796,10 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
         if relaxed:
             entry.update({"width": dflt["width"], "gap": None,
                           "note": f"rules_gen.uncontrolled 含 {key}：不做阻抗控制，用默认线宽，两线尽量并行、等长"})
+        elif fs_usb:
+            entry.update({"width": dflt["width"], "gap": None,
+                          "note": 'USB 全速（板上没有高速 PHY、高速 hub 或带高速 PHY 的 MCU）：阻抗和长度差都不关键，'
+                                  '用默认线宽；确实跑高速时在 floorplan diff_pairs 里写 "speed": "hs"'})
         elif not crit:
             entry.update({"width": dflt["width"], "gap": None,
                           "note": "慢速总线（≤1 Mbit/s 量级），阻抗不关键：用默认线宽，两线尽量并行、等长"})

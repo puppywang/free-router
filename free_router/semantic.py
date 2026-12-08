@@ -264,6 +264,35 @@ def _pt_seg(px, py, s):
 
 
 _SLOW_PAIR_RX = re.compile(r"CAN|LIN|RS485|RS422|485", re.I)
+_USB_PAIR_RX = re.compile(r"USB|^D[PM]$|^D[+-]$|_D[PM]$", re.I)
+# Parts that put a USB pair at high speed (480 Mbit/s): ULPI PHYs, HS hubs and bridges, MCUs with an internal HS PHY.
+# Without one of these on the pair (directly or through series parts) a USB pair is taken as full speed (12 Mbit/s,
+# e.g. an MCU's built-in FS PHY such as STM32H7 / F4 / RP2040 / ESP32-S3), where skew and impedance hardly matter.
+_USB_HS_PART_RX = re.compile(
+    r"USB33[0-9]{2}|USB334\d|TUSB121\d|USB25\d\d|USB2514|FE1\.1|GL85\d|GL3523|CH33[45]|FT2?232H|FT4232H|FT60[01]|"
+    r"CH347|CYUSB|CY7C68|LAN95\d\d|LAN78\d\d|AX88\d|RTL815\d|M?IMXRT|STM32F7[23]3|STM32U5[AFG]|STM32H7R|STM32N6|"
+    r"CH32V30[57]|ESP32-?P4|LPC55S?[26]|ATSAM[ESV]7|SAM[ESV]7", re.I)
+
+
+def pair_speed(board: Board, dp: dict) -> str:
+    """'hs', 'fs' or 'slow'. Floorplan diff_pairs "speed" wins; CAN / LIN / RS-485 by name are slow; a USB pair is
+    full speed unless a high-speed part (ULPI PHY, HS hub / bridge, MCU with an HS PHY) sits on it; others are hs."""
+    s = str(dp.get("speed") or "").lower()
+    if s in ("hs", "fs", "slow"):
+        return s
+    P, N = dp["p"], dp["n"]
+    if _SLOW_PAIR_RX.search(P):
+        return "slow"
+    if not (_USB_PAIR_RX.search(P) or _USB_PAIR_RX.search(N)):
+        return "hs"
+    nets = board.nets()
+    reach = {P, N} | {o.net for n in (P, N) for _, _, o in series_parts(board, n)}
+    for n in reach:
+        for p in nets.get(n, []):
+            c = board.comps[p.comp]
+            if _USB_HS_PART_RX.search(f"{c.value} {c.fp}"):
+                return "hs"
+    return "fs"
 
 
 def series_parts(board: Board, net: str) -> list:
@@ -281,16 +310,17 @@ def series_parts(board: Board, net: str) -> list:
 
 def diffpair_analysis(board: Board, default_skew_mm: float = 1.0, slow_skew_mm: float = 10.0) -> list:
     """Per pair: pin adjacency, and if routed: skew, coupling, via symmetry. Budget: the pair's own max_skew_mm,
-    else slow_skew_mm for CAN / LIN / RS-485 style buses, else default_skew_mm."""
+    else slow_skew_mm for slow pairs (CAN / LIN / RS-485, USB full speed: see pair_speed), else default_skew_mm."""
     nets = board.nets()
     out = []
     for dp in detect_diff_pairs(board):
         P, N = dp["p"], dp["n"]
-        slow = bool(_SLOW_PAIR_RX.search(P))
+        speed = pair_speed(board, dp)
+        slow = speed != "hs"  # CAN / RS-485 and USB full speed: skew and coupling hardly matter
         budget = dp.get("max_skew_mm", slow_skew_mm if slow else default_skew_mm)
         comps = {p.comp for n in (P, N) for p in nets.get(n, [])}
         r = {"p": P, "n": N, "pads_p": len(nets.get(P, [])), "pads_n": len(nets.get(N, [])),
-             "max_skew_mm": budget, "slow_bus": slow,
+             "max_skew_mm": budget, "slow_bus": slow, "speed": speed,
              "multidrop": len(nets.get(P, [])) > 2 or len(nets.get(N, [])) > 2,
              # every endpoint is fixed: nothing placement can do, only routing
              "placement_actionable": any(not board.comps[c].fixed for c in comps)}

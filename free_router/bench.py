@@ -246,7 +246,8 @@ def metrics_for(board_path, floorplan, sch, ses, dsn) -> dict:
         if d["multidrop"] or "skew" not in d:
             continue
         pairs.append({"p": d["p"], "n": d["n"], "skew_mm": round(d["skew"] * MIL2MM, 2), "budget_mm": d["max_skew_mm"],
-                      "vias_p": d["vias_p"], "vias_n": d["vias_n"], "coupling": round(d["coupling"], 2)})
+                      "vias_p": d["vias_p"], "vias_n": d["vias_n"], "coupling": round(d["coupling"], 2),
+                      "speed": d.get("speed", "hs")})
     min_w = fab_min_width(floorplan)
     thin = sorted({round(s.w, 2) for s in board.segs if s.w < min_w - 0.01})
     return {
@@ -280,7 +281,10 @@ def score(router: dict, m: dict) -> dict:
         "detour_p90": W["detour_p90"] * max(0.0, (m.get("detour_p90") or 1.0) - 1.0),
         "diff": sum(W["diff_skew_over_mm"] * max(0.0, p["skew_mm"] - p["budget_mm"])
                     + W["diff_via_mismatch"] * abs(p["vias_p"] - p["vias_n"])
-                    + W["diff_uncoupled"] * (1 - p["coupling"]) for p in m.get("diff_pairs", [])),
+                    # coupling only matters at high speed (not CAN / RS-485 / USB full speed); results without
+                    # "speed" (before 2026-12-08) count every pair as high speed
+                    + W["diff_uncoupled"] * (1 - p["coupling"]) * (p.get("speed", "hs") == "hs")
+                    for p in m.get("diff_pairs", [])),
     }
     gate = (unrouted == 0 and (router.get("violations") or 0) <= 0 and router.get("incomplete") is not None
             and not m.get("thin_traces"))
@@ -448,9 +452,12 @@ def summary_md(doc: dict, baseline: dict | None = None) -> str:
               "新增违规已扣除布线前就存在的违规；线宽低于工厂最小线宽（floorplan `min_width`，默认 3.5 mil）也算不通过。"]
     pairs = [(r["name"], p) for r in doc["cases"] if "metrics" in r for p in r["metrics"]["diff_pairs"]]
     if pairs:
-        lines += ["", "## 差分对", "", "| 板 | 对 | 长度差 mm（预算） | P/N 过孔 | 耦合比例 |", "|---|---|---|---|---|"]
+        spd = {"hs": "高速", "fs": "USB 全速", "slow": "慢速总线"}
+        lines += ["", "## 差分对", "", "| 板 | 对 | 速率 | 长度差 mm（预算） | P/N 过孔 | 耦合比例 |", "|---|---|---|---|---|---|"]
         for n, p in pairs:
-            lines.append(f"| {n} | {p['p']} / {p['n']} | {p['skew_mm']}（{p['budget_mm']}） | {p['vias_p']} / {p['vias_n']} | {p['coupling']:.0%} |")
+            lines.append(f"| {n} | {p['p']} / {p['n']} | {spd.get(p.get('speed', 'hs'), p.get('speed'))} | "
+                         f"{p['skew_mm']}（{p['budget_mm']}） | {p['vias_p']} / {p['vias_n']} | {p['coupling']:.0%} |")
+        lines += ["", "耦合比例只对高速差分对计分；USB 全速、CAN / RS-485 只看长度差（预算 10 mm）和 P/N 过孔数。"]
     lines += si_md(doc, base)
     lines += critical_md(doc["cases"])
     return "\n".join(lines) + "\n"

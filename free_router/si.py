@@ -54,7 +54,6 @@ CRITICAL_MIN_WEIGHT = 0.5
 _CLOCK_RX = re.compile(r"CLK|SCK|SCLK|MCLK|BCLK|LRCK|XTAL|OSC|MCO|XIN|XOUT|HSE|LSE|(^|_)X(IN|OUT|I|O)(_|$)", re.I)
 _HS_RX = re.compile(r"USB.*D[PMN+-]|^D[PM+-]$|ETH|RMII|RGMII|SDIO|SDMMC|QSPI|OSPI|HDMI|LVDS|MIPI|PCIE|SATA|DDR|DQS|"
                     r"TMDS|SERDES|(^|_)RF(_|$)|ANT", re.I)
-_SLOW_PAIR_RX = re.compile(r"CAN|LIN|RS485|RS422|485", re.I)
 
 KIND_ZH = {"split": "跨平面分割", "void": "跨平面空洞/缝隙", "outside": "超出参考平面范围", "noref": "没有参考平面"}
 
@@ -62,13 +61,13 @@ KIND_ZH = {"split": "跨平面分割", "void": "跨平面空洞/缝隙", "outsid
 # ---------------------------------------------------------------------------------------------- nets
 def classify_nets(board: Board, cfg: dict) -> dict:
     """net -> {"class", "weight"} for signal nets (GND, supplies and plane nets are left out)."""
-    from .semantic import detect_diff_pairs, gnd_nets, power_nets
+    from .semantic import detect_diff_pairs, gnd_nets, pair_speed, power_nets
     skip = gnd_nets(board) | power_nets(board) | set(board.planes)
     ign = [re.compile(r, re.I) for r in cfg.get("si_ignore") or []]
     user = [re.compile(r, re.I) for r in cfg.get("si_critical") or []]
     pair_cls = {}
     for dp in detect_diff_pairs(board):
-        c = "slow_pair" if _SLOW_PAIR_RX.search(dp["p"]) else "diff"
+        c = "slow_pair" if pair_speed(board, dp) != "hs" else "diff"  # CAN / RS-485 and USB full speed
         pair_cls[dp["p"]] = pair_cls[dp["n"]] = c
     xtal = set()
     for c in board.comps.values():

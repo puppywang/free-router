@@ -79,6 +79,9 @@ class Bench(unittest.TestCase):
         bad = bench.score({"incomplete": 2, "violations": 1}, m)
         self.assertFalse(bad["gate"])
         self.assertAlmostEqual(bad["score"] - ok["score"], 2 * 200 + 100)
+        fs = bench.score({"incomplete": 0, "violations": 0},
+                         {**m, "diff_pairs": [{**m["diff_pairs"][0], "speed": "fs"}]})
+        self.assertAlmostEqual(ok["score"] - fs["score"], 5)  # coupling counts only for high-speed pairs
         thin = bench.score({"incomplete": 0, "violations": 0}, {**m, "thin_traces": 2})
         self.assertFalse(thin["gate"])  # neck-downs below the fab minimum fail the gate
         self.assertEqual(thin["score"], ok["score"])

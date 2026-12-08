@@ -21,8 +21,8 @@ def part(ref, x, y, nets, value="", fp="X", layer="Top"):
     return Comp(ref, fp, x, y, 0.0, (x - 20, min(ys) - 20, x + 20, max(ys) + 20), pads, value=value)
 
 
-def ic(ref, x, y, nets):
-    return part(ref, x, y, list(nets) + [""] * max(0, 6 - len(nets)), fp="SOIC")
+def ic(ref, x, y, nets, value=""):
+    return part(ref, x, y, list(nets) + [""] * max(0, 6 - len(nets)), value=value, fp="SOIC")
 
 
 def board(comps, segs, vias=(), pours=(), layers=L4):
@@ -39,16 +39,34 @@ SOLID = [{"net": "GND", "layers": [15], **FULL}, {"net": "+3V3", "layers": [16],
 
 
 def usb_parts():
-    return [ic("U1", -600, 0, ["USB_DP", "USB_DM", "GND"]), ic("U2", 600, 0, ["USB_DP", "USB_DM", "GND"])]
+    # USB3300: a high-speed ULPI PHY, so the pair counts as high speed (a bare MCU pair would be USB full speed)
+    return [ic("U1", -600, 0, ["USB_DP", "USB_DM", "GND"], "USB3300"), ic("U2", 600, 0, ["USB_DP", "USB_DM", "GND"])]
 
 
 def kinds(res, kind):
     return [i for i in res["issues"] if i["kind"] == kind]
 
 
+class TestPairSpeed(unittest.TestCase):
+    def test_usb_full_speed_unless_a_high_speed_part(self):
+        from free_router.semantic import pair_speed
+        dp = {"p": "USB_DP", "n": "USB_DM"}
+        mcu = ic("U1", 0, 0, ["USB_DP", "USB_DM"], "STM32H723ZGT6")
+        self.assertEqual(pair_speed(board([mcu], []), dp), "fs")
+        # through 22R series resistors to a ULPI PHY: high speed
+        r1 = part("R1", 200, 0, ["USB_DP", "PHY_DP"], "22R", "R0603")
+        r2 = part("R2", 260, 0, ["USB_DM", "PHY_DM"], "22R", "R0603")
+        phy = ic("U2", 400, 0, ["PHY_DP", "PHY_DM"], "USB3300-EZK")
+        self.assertEqual(pair_speed(board([mcu, r1, r2, phy], []), dp), "hs")
+        self.assertEqual(pair_speed(board([mcu], []), {**dp, "speed": "hs"}), "hs")  # floorplan says so
+        self.assertEqual(pair_speed(board([mcu], []), {"p": "CAN_H", "n": "CAN_L"}), "slow")
+        self.assertEqual(pair_speed(board([mcu], []), {"p": "ETH_TXP", "n": "ETH_TXN"}), "hs")
+
+
 class TestClassify(unittest.TestCase):
     def test_classes(self):
-        b = board([ic("U1", 0, 0, ["USB_DP", "USB_DM", "CAN_H", "CAN_L", "HSE_IN", "USBC_CC1", "GND", "+3V3", "LED"])],
+        b = board([ic("U1", 0, 0, ["USB_DP", "USB_DM", "CAN_H", "CAN_L", "HSE_IN", "USBC_CC1", "GND", "+3V3", "LED"],
+                      "STM32F723IEK6")],
                   [Seg("LED", "Top", 0, 0, 10, 0, 5)])
         c = classify_nets(b, SI_DEFAULTS)
         self.assertEqual(c["USB_DP"]["class"], "diff")

@@ -101,6 +101,23 @@ def cmd_bench(a) -> int:
         return 0
     cfg = bench.load_cases(a.cases)
     only = set(a.only) if a.only else None
+    if a.bench_cmd == "calib":
+        from . import calib
+        if a.rescore:
+            out = a.rescore
+            print(f"calib rescore {out}{' (re-estimating)' if a.reestimate else ''}", flush=True)
+            doc = calib.rescore(out, a.reestimate)
+        else:
+            out = a.out or os.path.join("runs", "calib-" + time.strftime("%Y%m%d-%H%M%S"))
+            print(f"calib -> {out}", flush=True)
+            doc = calib.run(cfg, out, only, a.seeds, a.jobs, _kv(a.set) or None, a.variant_seed,
+                            lambda s: print("  " + s, flush=True))
+        md = calib.summary_md(doc)
+        with open(os.path.join(out, "calib.md"), "w", encoding="utf-8") as f:
+            f.write(md)
+        print()
+        print(md)
+        return 0
     if a.bench_cmd == "sweep":
         grid = bench.parse_grid(a.grid)
         opts = {k: v for k, v in {"planes": a.planes, "passes": a.passes, "timeout_s": a.timeout,
@@ -250,6 +267,17 @@ def main(argv=None) -> int:
     p.add_argument("--timeout", type=int)
     p.add_argument("--jobs", type=int, default=4, help="routes in parallel")
     p.add_argument("--out")
+    p.set_defaults(fn=cmd_bench)
+    p = bsub.add_parser("calib", help="rank placement variants by the global router and by Freerouting; correlate")
+    p.add_argument("--cases", default=os.path.join("bench", "cases.local.json"))
+    p.add_argument("--only", nargs="+", help="case names")
+    p.add_argument("--seeds", type=int, default=4, help="routing-order seeds per variant (results are averaged)")
+    p.add_argument("--variant-seed", type=int, default=0, help="seed of the random placement variants")
+    p.add_argument("--set", action="append", metavar="KEY=VALUE", help="extra Freerouting router setting")
+    p.add_argument("--jobs", type=int, default=8, help="routes in parallel")
+    p.add_argument("--out")
+    p.add_argument("--rescore", metavar="DIR", help="score the saved sessions of an earlier calib run again (no routing)")
+    p.add_argument("--reestimate", action="store_true", help="with --rescore: also re-run the global-router estimates")
     p.set_defaults(fn=cmd_bench)
     p = bsub.add_parser("compare", help="compare two bench outputs")
     p.add_argument("before")

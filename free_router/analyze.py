@@ -27,6 +27,23 @@ MIL2MM = 0.0254
 
 DETOUR_MIN_MST = 40.0  # mil
 
+# Pre-route estimate of the routed score (bench score without the diff-pair part), from the step 2a calibration
+# (docs/roadmap.md): global-route wire length ranks routed length well; air-wire crossings rank routed vias better
+# than the global router's own via count, which swings with its settings. Overflow terms are kept for congested
+# boards but were not exercised by the calibration (no variant overflowed).
+ROUTE_COST_WEIGHTS = {"gr_wire_mm": 0.05, "crossings": 0.3, "gr_overflow": 20.0, "gr_overflow_fanout": 5.0}
+
+
+def route_cost(metrics: dict) -> dict | None:
+    """Estimated routing cost (lower is better) from placement + global-route metrics; None without a global route."""
+    g, p = metrics.get("global_route"), metrics.get("placement") or {}
+    if not g:
+        return None
+    vals = {"gr_wire_mm": g.get("wire_mm"), "crossings": p.get("crossings"), "gr_overflow": g.get("overflow"),
+            "gr_overflow_fanout": g.get("overflow_fanout")}
+    parts = {k: _r(w * (vals[k] or 0), 1) for k, w in ROUTE_COST_WEIGHTS.items()}
+    return {"value": _r(sum(parts.values()), 1), "parts": parts}
+
 DEFAULTS = {
     "cell": 50.0,             # grid cell, mil
     "plane_factor": 0.35,     # routing capacity of a plane layer relative to a free layer
@@ -249,6 +266,7 @@ class Analyzer:
                                        "vias_by_net_top": sorted(((n, r["vias"]) for n, r in nrep.items() if r["vias"]),
                                                                  key=lambda x: -x[1])[:8]}
             self._t("global_route", t)
+            metrics["route_cost"] = route_cost(metrics)
 
         graph = None
         routed_util = None

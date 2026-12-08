@@ -168,7 +168,12 @@ gr.evaluate_moves(board_after, ["U4"])   # 增量重布，返回 gr_* 收益
 - 布线：每个网络按 Prim 顺序用多源 A* 连成树，然后 PathFinder 协商拥塞：代价 =（基础 + 历史）×（1 + 当前惩罚 × 超限量），超限网络拆掉重布，直到无溢出或达到 `gr_iters` 轮。
 - 层方向：奇偶层交替首选水平、垂直方向，逆向走线乘 `gr_wrong_way`。没有这一项的话，全局布线里交叉不付代价，过孔会被严重低估。
 - 溢出分两类：`overflow` 是布线器本可以协商掉但没能解决的；`overflow_fanout` 是平面扇出过孔挤在同一格里放不下，属于焊盘密度或布局问题，不计入前者。
-- 它是估计：不做设计规则级的详细布线，线长按格子曼哈顿距离计。RC4 上的估计是 2489 mm、32 个信号过孔，实际 Freerouting 的信号走线长度与之接近；过孔更多的部分主要来自平面网络被当成信号布线（见 `plane_net_traces`）。
+- 它是估计：不做设计规则级的详细布线，线长按格子曼哈顿距离计。
+- 校准结果（[roadmap 第 2a 步](docs/roadmap.md)）：
+  - 线长排序可靠，和实际总线长的 Spearman 相关 0.85–0.95；
+  - 信号过孔数不可靠：RC4 估 37 个，实际约 94 个，排序也对不上，调参修不好。
+- 所以布前比较布局时用 `metrics.route_cost`：0.05 × 全局线长 + 0.3 × 飞线交叉 + 溢出项。它和实际布线分的 Spearman 相关是 0.79–0.83，噪声上限约 0.92。
+  - 它只适合粗筛：两个布局实际分差小于 5 分时，排对的概率只有六成多。
 
 ## 性能与原生内核
 
@@ -219,6 +224,9 @@ free-router bench compare runs/bench-a runs/bench-b
 # 参数扫描：每组参数 × 每块板都布一次，按综合分排序；带上种子可以看到同一组参数的波动
 free-router bench sweep --jobs 12 --grid scoring.default_undesired_direction_trace_cost=1.0,1.25,1.5 \
   --grid scoring.via_costs=50,75 --grid autorouter.item_order_seed=1,2,3,4 --out runs/sweep-x
+# 校准：每块板生成一批布局变体，比较布前估计和 Freerouting 实际结果的排序（结果写 calib.md）
+free-router bench calib --only rc4 h723 --seeds 4 --jobs 10 --out runs/calib-a
+free-router bench calib --rescore runs/calib-a --reestimate   # 改了评分或估计后重算，不重新布线
 # 给单个 SES 打分（与 bench 同一套指标和权重），MCP 多次试布时用它挑最好的一次
 free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/route_s2.log --json
 ```
@@ -249,6 +257,7 @@ free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/ro
 
 ## 已知局限
 
+- 布前估计（`route_cost`）只校准过两块同家族的 4 层板，而且这些变体都没有拥塞，所以「能否预测布不通」还没有验证过。
 - 全局布线是格子级估计，不保证详细布线可通；狭窄区域以 `congestion`（`source: global`）的形式提示，阈值默认是利用率 0.9。
 - 上千网络的大板整板全局布线需要数秒（见上表）。进一步提速要换算法：先做 FastRoute 式的模式布线（L/Z 形），只在拥塞区域做迷宫搜索；整网布线和协商循环也下沉到 C；多网络并行。这些会改变结果，留作后续。
 - 电源和地平面网络不参与全局布线和交叉计算，所以退耦移动的收益主要看移动前后的距离。

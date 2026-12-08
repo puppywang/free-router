@@ -260,6 +260,14 @@ class PlaneTraces(unittest.TestCase):
         rep = analyze(board([a, c], segs), {"whatif": False})
         self.assertAlmostEqual(rep["metrics"]["routing"]["detour_p90"], 60 / 40, places=2)
 
+    def test_route_cost_estimate(self):
+        rep = analyze(twisted(), {"whatif": False})
+        rc = rep["metrics"]["route_cost"]
+        g, p = rep["metrics"]["global_route"], rep["metrics"]["placement"]
+        self.assertAlmostEqual(rc["parts"]["crossings"], 0.3 * p["crossings"], places=1)
+        self.assertAlmostEqual(rc["parts"]["gr_wire_mm"], 0.05 * g["wire_mm"], places=1)
+        self.assertAlmostEqual(rc["value"], sum(rc["parts"].values()), places=1)
+        self.assertNotIn("route_cost", analyze(twisted(), {"engine": "proxy", "whatif": False})["metrics"])
 
 
 def ic(ref, x, y, nets, fixed=True):

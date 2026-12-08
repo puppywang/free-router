@@ -458,6 +458,42 @@ def _layout_source(a):
     return {"dsn_prep": os.path.abspath(prep), "_base": os.getcwd()}, files, case
 
 
+_VERDICT = {"stricter": "编辑器更严：布线按编辑器", "looser": "编辑器更松：DRC 查不出工厂做不了的", "same": "一致",
+            "missing": "编辑器没有这条"}
+
+
+def cmd_fab_check(a) -> int:
+    """Fab capability vs the editor's DRC rules. Exit 0 always: 'looser' is a warning, not an error."""
+    from . import fab
+    with open(a.editor_rules, encoding="utf-8") as f:
+        ed = fab.editor_limits(json.load(f))
+    rows = fab.check(ed, a.layers, a.oz)
+    eff = fab.effective(a.layers, a.oz, ed)
+    if a.json:
+        print(json.dumps({"editor": ed, "check": rows, "effective": eff, "fab": fab.data()["name"],
+                          "checked": fab.data()["checked"]}, ensure_ascii=False, indent=1))
+        return 0
+    print(f"# 工厂能力（{fab.data()['name']}，{fab.data()['checked']} 核对，{a.layers} 层 {a.oz:g} oz）对编辑器 DRC 规则\n")
+    print("| 项目 | 工厂 | 编辑器 | 取值 | 结论 |\n|---|---|---|---|---|")
+    for r in rows:
+        ev = "—" if r["editor"] is None else f"{r['editor']:g} {r['unit']}"
+        print(f"| {r['label']} | {r['fab']:g} {r['unit']} | {ev} | {r.get('effective', r['fab']):g} {r['unit']} | "
+              f"{_VERDICT[r['verdict']]} |")
+    print(f"\n布线下限：线宽 {eff['min_width_mil']:g} mil，线距 {eff['min_space_mil']:.3g} mil，"
+          f"铜到铜 {eff['copper_clear_mil']:.3g} mil，差分对线宽 ≥ {eff['pair_width_min_mil']:g} mil、"
+          f"间隙 ≥ {eff['pair_gap_min_mil']:.3g} mil")
+    return 0
+
+
+def cmd_fab_show(a) -> int:
+    from . import fab
+    out = {"capability": fab.capability(a.layers), "stackups": {n: fab.stackup(n) for n in fab.stackup_names(a.layers)},
+           "default_stackup": fab.default_stackup(a.layers), "checked": fab.data()["checked"],
+           "sources": fab.data()["sources"]}
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    return 0
+
+
 def cmd_rules_gen(a) -> int:
     """Suggest net rules (power widths from current, diff-pair width / gap from impedance); --apply writes them."""
     from . import autorules
@@ -489,7 +525,15 @@ def cmd_rules_gen(a) -> int:
         print(f"error: {src} is not a JSON object", file=sys.stderr)
         return 2
     board = load_board(files["board"], None, src, files.get("dsn"), files.get("sch"))
-    gen = autorules.generate(board, spec)
+    rules_path = a.editor_rules or files.get("drc_rules")
+    editor = None
+    if rules_path and rules_path != "none":
+        from . import fab
+        with open(rules_path, encoding="utf-8") as f:
+            editor = fab.editor_limits(json.load(f))
+    gen = autorules.generate(board, spec, editor=editor)
+    if editor:
+        gen["editor_rules"] = rules_path
     result = None
     if a.apply:
         result = autorules.apply(spec, gen, overwrite=a.overwrite)
@@ -606,8 +650,24 @@ def main(argv=None) -> int:
     p.add_argument("--floorplan", help="floorplan.json to read and (with --apply) write; default the board's own")
     p.add_argument("--apply", action="store_true", help="write net_rules / diff_pairs into the floorplan (.bak first)")
     p.add_argument("--overwrite", action="store_true", help="with --apply: also replace existing hand values")
+    p.add_argument("--editor-rules", help="the editor's DRC rule configuration (JSON of pcb_Drc."
+                                          "getCurrentRuleConfiguration); with --work, drc_rules.json there is used "
+                                          "by default; 'none' to ignore it")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_rules_gen)
+
+    fb = sub.add_parser("fab", help="fab parameters (data/fab_jlc.json) and the editor's DRC rules against them")
+    fsub = fb.add_subparsers(dest="fab_cmd", required=True)
+    p = fsub.add_parser("check", help="fab capability vs the editor's DRC rules, item by item")
+    p.add_argument("--editor-rules", required=True, help="JSON of pcb_Drc.getCurrentRuleConfiguration()")
+    p.add_argument("--layers", type=int, default=4)
+    p.add_argument("--oz", type=float, default=1.0, help="outer copper weight")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_fab_check)
+    p = fsub.add_parser("show", help="capability and stackups")
+    p.add_argument("--layers", type=int, default=4)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_fab_show)
 
     hs = sub.add_parser("history", help="tabu memory of tried moves")
     hsub = hs.add_subparsers(dest="history_cmd", required=True)

@@ -169,6 +169,26 @@ free-router rules gen --case rc4 --floorplan runs/x/floorplan.json --apply  # �
 
 报告每行一个网络：类别、估计电流和理由、建议线宽/间距、现有手工值、差别。`--json` 输出同样内容。
 
+**下限：工厂能力和编辑器 DRC 取严**
+
+- **工厂能力**：来自 `free_router/data/fab_jlc.json`，嘉立创公开的工艺能力和叠层，注明来源和核对日期。
+- **编辑器 DRC 规则**：工作目录里有 `drc_rules.json` 时，最小线宽、线距、铜到铜间距、差分对线宽和间隙都取两者中较严的。这个文件由 MCP 的 `pcb_flow_drc_gate` 从编辑器读出，内容就是 `pcb_Drc.getCurrentRuleConfiguration()`。
+  - 也可以用 `--editor-rules <file>` 指定；`--editor-rules none` 忽略。
+- **为什么要取严**：编辑器的默认规则比嘉立创能力严，例如：
+  - 最小线宽 5 mil，嘉立创 3.5 mil；
+  - 线到焊盘 0.152 mm，嘉立创 0.1 mm；
+  - 差分对间隙 6 mil，嘉立创 3.5 mil。
+
+  只按工厂能力出规则，编辑器 DRC 会报错。
+- **手工值低于下限**：`net_rules.default` 低于下限时，报告会标出来。
+
+```powershell
+free-router fab check --editor-rules work/drc_rules.json [--layers 4] [--json]   # 逐项对比：编辑器更严 / 更松 / 一致
+free-router fab show [--layers 4]                                                  # 工艺能力和叠层
+```
+
+编辑器规则比工厂松的项目（DRC 会放过工厂做不了的）在 `fab check` 里标为“更松”。
+
 **电源线宽**
 
 1. 分类：地（GND…）、电源（名字像电源，或挂了两个以上对地电容），以及经功率二极管、磁珠、电感、保险丝、≤1 Ω 电阻和电源相连的网络（如经二极管并入 12 V 的 `IGN_12`、开关节点）。
@@ -289,6 +309,12 @@ MCP 提供两个工具，会自动找到已用 `pip install -e .` 安装的 free
 
 - `pcb_flow_optimize { workDir, refresh?, maxMoves?, iters?, chains?, finalists?, seeds?, lock?, moveUi?, timeoutSec? }`：返回 `summary.md`、`bestMoves`（总体最好）和 `bestMovesSmall`（移动数不超过 `maxMoves` 里最好），结果写到 `<workDir>/work/optimize/<时间戳>/`。
 - `pcb_flow_verify_moves { workDir, candidates: {name: moves}, refresh?, seeds?, timeoutSec? }`：把给定的移动集合和当前布局一起多种子布线比较。分析器的推荐方案在应用前宜先这样验证（第 2a、2b 步实测它在 RC4 上会让布线变差）。
+
+DRC 门槛：`pcb_flow_drc_gate { workDir, baseline?, rebuild?, rules? }` 先重建铺铜再跑编辑器 DRC，和基线比出通过 / 不通过。
+
+- **先存基线**：布线前对原板跑一次 `baseline: "save"`，原有的错误（例如复制工程带来的网表不一致）就不会算进去。
+- **之后默认 `compare`**：没有哪一类错误比基线多就算通过。
+- **同时检查规则**：把编辑器的 DRC 规则存到 `work/drc_rules.json`，并做一次 `fab check`。
 
 注意：`pcb_flow_stitch` 加完缝合过孔后会自动重建铺铜；如果是手工加过孔，记得再调一次 `pcb_flow_rebuild_pours`，否则 DRC 会报铺铜与过孔的间距错误。
 

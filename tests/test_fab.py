@@ -79,5 +79,42 @@ class StackupOf(unittest.TestCase):
         self.assertIn("warning", ar.stackup_of(self._B(8), {}))
 
 
+class EditorRules(unittest.TestCase):
+    """tests/data/easyeda_default_rules.json: pcb_Drc.getCurrentRuleConfiguration() of a fresh EasyEDA Pro
+    project (2026-12-09)."""
+
+    def setUp(self):
+        import json
+        import os
+        with open(os.path.join(os.path.dirname(__file__), "data", "easyeda_default_rules.json"), encoding="utf-8") as f:
+            self.ed = fab.editor_limits(json.load(f))
+
+    def test_limits(self):
+        self.assertAlmostEqual(self.ed["track_min_mil"], 5.0)
+        self.assertAlmostEqual(self.ed["track_track_mil"], 4.016, places=2)
+        self.assertAlmostEqual(self.ed["copper_clear_mil"], 5.984, places=2)  # pads: 0.152 mm
+        self.assertAlmostEqual(self.ed["via_drill_min_mm"], 0.3, places=3)
+        self.assertAlmostEqual(self.ed["copper_to_outline_mm"], 0.3, places=3)
+        self.assertAlmostEqual(self.ed["pair_gap_min_mil"], 6.0, places=2)
+
+    def test_check_and_effective(self):
+        rows = {r["item"]: r for r in fab.check(self.ed)}
+        self.assertTrue(all(r["verdict"] == "stricter" for r in rows.values()), rows)  # the editor default is cautious
+        eff = fab.effective(4, 1.0, self.ed)
+        self.assertEqual(eff["min_width_mil"], 5.0)
+        self.assertEqual(fab.effective(4)["min_width_mil"], 3.5)
+        loose = dict(self.ed, track_min_mil=3.0)
+        self.assertEqual({r["item"]: r["verdict"] for r in fab.check(loose)}["track_min_mil"], "looser")
+        self.assertEqual(fab.check({})[0]["verdict"], "missing")
+
+    def test_pair_gap_follows_the_editor(self):
+        st = fab.stackup("JLC04161H-7628")
+        # a 1 mil default clearance: the gap starts at the floor, which is the fab's 3.5 mil without the editor
+        g_fab = ar.pair_geometry(100, st, 1.0, 5.0, 6.0)
+        g_ed = ar.pair_geometry(100, st, 1.0, 5.0, 6.0, min_gap=fab.effective(4, 1.0, self.ed)["pair_gap_min_mil"])
+        self.assertLess(g_fab["gap"], 6.0)
+        self.assertGreaterEqual(g_ed["gap"], 6.0)
+
+
 if __name__ == "__main__":
     unittest.main()

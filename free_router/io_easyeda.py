@@ -64,6 +64,7 @@ def find_inputs(work: str) -> dict:
         "floorplan": pick("floorplan.json"),
         "dsn": pick("route.dsn", "route_raw.dsn", "stitch_raw.dsn"),
         "sch": pick("sch.json", "sch_geometry.json"),
+        "drc_rules": pick("drc_rules.json"),  # the editor's DRC rule configuration (MCP pcb_flow_drc_gate)
     }
 
 

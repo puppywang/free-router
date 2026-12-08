@@ -690,14 +690,15 @@ def pair_type(p: str, n: str):
     return "generic", 100.0, True, "未知类型，按 100 Ω 差分"
 
 
-def pair_geometry(zd: float, stack: dict, default_clear: float, min_width: float, max_width: float | None):
+def pair_geometry(zd: float, stack: dict, default_clear: float, min_width: float, max_width: float | None,
+                  min_gap: float | None = None):
     """Pick (width, gap) for a target Zdiff on the outer layer, with the JLC-calibrated coated-microstrip model.
     Start at gap = default clearance; widen the gap when the width comes out below min_width, tighten it (down to
     the fab minimum space) when above max_width."""
     h = stack["dielectric_mm"] / MIL_MM
     t = outer_copper_mil(stack["outer_oz"])
     er = stack["er"]
-    min_s = fab.min_space(stack.get("layers", 4), stack["outer_oz"])
+    min_s = min_gap if min_gap is not None else fab.min_space(stack.get("layers", 4), stack["outer_oz"])
     s = max(default_clear, min_s)
     w = solve_width(zd, s, h, t, er, coated=True)
     tried = 0
@@ -716,26 +717,39 @@ def pair_geometry(zd: float, stack: dict, default_clear: float, min_width: float
 
 
 # ------------------------------------------------------------------------------------------------- main
-def default_rule(board: Board, spec: dict) -> dict:
+def default_rule(board: Board, spec: dict, limits: dict | None = None) -> dict:
+    """The default signal rule. limits: fab.effective() (fab capability, and the editor's DRC rules when known);
+    a floorplan value below them is kept but flagged."""
+    n = len(board.layers)
+    lim = limits or fab.effective(n)
+    mw, mc = lim["min_width_mil"], lim["copper_clear_mil"]
     nr = (spec.get("net_rules") or {}).get("default")
     if nr:
-        return {"width": float(nr["width"]), "clearance": float(nr["clearance"]), "source": "floorplan net_rules.default"}
+        out = {"width": float(nr["width"]), "clearance": float(nr["clearance"]), "source": "floorplan net_rules.default"}
+        low = [f"线宽 {out['width']:g} < {mw:g}" if out["width"] < mw - 1e-6 else "",
+               f"间距 {out['clearance']:g} < {mc:.2f}" if out["clearance"] < mc - 1e-6 else ""]
+        if any(low):
+            out["warning"] = "低于" + ("工厂和编辑器 DRC" if limits and "editor" in lim["source"] else "工厂") +                 "下限：" + "，".join(x for x in low if x)
+        return out
     if board.source.get("dsn"):
         w, c = board.rules.width, board.rules.clearance
-        n = len(board.layers)
-        return {"width": max(w, fab.min_width(n)), "clearance": max(c, fab.min_space(n)), "source": "DSN 默认规则"}
-    n = len(board.layers)
-    return {"width": max(PREF_WIDTH, fab.min_width(n)), "clearance": max(PREF_CLEAR, fab.min_space(n)),
-            "source": f"JLC 能力（≥{fab.min_width(n):g}/{fab.min_space(n):g}，取 5/6）"}
+        return {"width": max(w, mw), "clearance": max(c, mc), "source": "DSN 默认规则"}
+    src = "JLC 能力" + ("和编辑器 DRC 规则" if "editor" in lim["source"] else "")
+    return {"width": max(PREF_WIDTH, mw), "clearance": max(PREF_CLEAR, round(mc, 2)),
+            "source": f"{src}（≥{mw:g}/{mc:.3g}，取 {max(PREF_WIDTH, mw):g}/{max(PREF_CLEAR, round(mc, 2)):g}）"}
 
 
-def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None = None) -> dict:
-    """Suggested net rules for a board. spec: the floorplan dict (net_rules, pours, stackup, diff_pairs, rules_gen)."""
+def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None = None,
+             editor: dict | None = None) -> dict:
+    """Suggested net rules for a board. spec: the floorplan dict (net_rules, pours, stackup, diff_pairs, rules_gen).
+    editor: fab.editor_limits() of the editor's DRC rules; minimum widths and gaps then follow the stricter of
+    the fab and the editor."""
     spec = spec if spec is not None else board.source.get("spec", {})
     opts = {**DEFAULTS, **(spec.get("rules_gen") or {})}
     acfg = {"diff_skew_mm": 1.0, "diff_skew_slow_mm": 10.0, **(spec.get("analysis") or {}), **(analysis_cfg or {})}
     stack = stackup_of(board, spec)
-    dflt = default_rule(board, spec)
+    limits = fab.effective(len(board.layers), stack["outer_oz"], editor)
+    dflt = default_rule(board, spec, limits)
     hand = {k: v for k, v in (spec.get("net_rules") or {}).items() if k != "default"}
     tree = PowerTree(board, opts)
     dt = float(opts["temp_rise_c"])
@@ -843,8 +857,9 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
         else:
             ref = "Inner1" if len(board.layers) > 2 else "Bottom"
             ref_net = next((n for n, ls in board.planes.items() if ref in ls), None)
-            g = pair_geometry(zd, stack, dflt["clearance"], max(PREF_WIDTH, dflt["width"]) if len(board.layers) > 2
-                              else dflt["width"], lim[0])
+            g = pair_geometry(zd, stack, dflt["clearance"],
+                              max(PREF_WIDTH if len(board.layers) > 2 else 0, dflt["width"], limits["pair_width_min_mil"]),
+                              lim[0], min_gap=limits["pair_gap_min_mil"])
             notes = []
             if g is None:
                 entry.update({"width": dflt["width"], "gap": None, "note": "算不出合适的线宽 / 间距，用默认线宽"})
@@ -869,7 +884,7 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
                           "note": "；".join(notes) or None})
         entry["hand"] = {n: hand.get(n) for n in (P, N) if hand.get(n)}
         pairs.append(entry)
-    return {"default": dflt, "stackup": stack, "options": {k: opts[k] for k in DEFAULTS if k != "currents"},
+    return {"default": dflt, "stackup": stack, "limits": limits, "options": {k: opts[k] for k in DEFAULTS if k != "currents"},
             "overrides": opts.get("currents") or {}, "rows": rows, "pairs": pairs,
             "routable_inner": routable_inner}
 
@@ -962,6 +977,13 @@ def report_md(gen: dict, title: str = "") -> str:
     d, st = gen["default"], gen["stackup"]
     L = [f"# 自动网络规则{('：' + title) if title else ''}", ""]
     L.append(f"- 默认信号线：{d['width']:g} mil 线宽 / {d['clearance']:g} mil 间距（来自 {d['source']}）")
+    if d.get("warning"):
+        L.append(f"- **注意**：默认规则{d['warning']}，编辑器 DRC 会报错")
+    lim = gen.get("limits")
+    if lim:
+        L.append(f"- 下限（{'工厂能力和编辑器 DRC 规则取严' if 'editor' in lim['source'] else '工厂能力'}）："
+                 f"线宽 {lim['min_width_mil']:g} mil，线距 {lim['min_space_mil']:.3g} mil，"
+                 f"铜到铜 {lim['copper_clear_mil']:.3g} mil，差分对间隙 ≥ {lim['pair_gap_min_mil']:.3g} mil")
     er_pub = f"（板材标称 {st['er_published']:g}）" if st.get("er_published") and st["er_published"] != st["er"] else ""
     L.append(f"- 叠层：{st['name']}，外层 {st['outer_oz']:g} oz，内层 {st['inner_oz']:g} oz，"
              f"外层到参考面 {st['dielectric_mm']:g} mm，εr {st['er']:g}{er_pub}（{st['source']}）")

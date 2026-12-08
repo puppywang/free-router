@@ -453,6 +453,23 @@ def top_k_overlap(rows: list, est_key: str, k: int = 3) -> dict:
             "pick_routed_rank": 1 + [r["id"] for r in by_act].index(by_est[0]["id"]), "n": len(ok)}
 
 
+def auc(score, label) -> float | None:
+    """Probability that a positive scores above a negative (ties count half); None without both classes."""
+    pos = [s for s, l in zip(score, label) if l]
+    neg = [s for s, l in zip(score, label) if not l]
+    if not pos or not neg:
+        return None
+    return round(sum((p > n) + 0.5 * (p == n) for p in pos for n in neg) / (len(pos) * len(neg)), 3)
+
+
+def unrouted_auc(rows: list) -> dict:
+    """Per estimate: AUC for "some connection left unrouted" (mean over the seeds > 0); higher estimate = predicted
+    failure. None when every variant routes (or none does)."""
+    ok = [r for r in rows if "score_route" in r["actual"]]
+    fail = [r["actual"]["unrouted"] > 0 for r in ok]
+    return {k: auc([r["estimate"].get(k) or 0 for r in ok], fail) for k, _ in EST_COLS}
+
+
 # ---------------------------------------------------------------------------------------------- driver
 
 def run(cfg, out_dir, only=None, seeds=4, jobs=4, params=None, variant_seed=0, progress=None, plan="default") -> dict:
@@ -511,6 +528,7 @@ def _finish(out_dir, meta, rows, names) -> dict:
            "cases": {n: {"correlations": correlations([r for r in rows if r["case"] == n]),
                          "top3": {k: top_k_overlap([r for r in rows if r["case"] == n], k) for k, _ in EST_COLS},
                          "reliability": split_half([r for r in rows if r["case"] == n]),
+                         "unrouted_auc": unrouted_auc([r for r in rows if r["case"] == n]),
                          "resolution": {k: pairwise_resolution([r for r in rows if r["case"] == n], k)
                                         for k in ("est_score", "est_v0")}} for n in names}}
     with open(os.path.join(out_dir, "calib.json"), "w", encoding="utf-8") as f:
@@ -578,6 +596,13 @@ def summary_md(doc: dict) -> str:
             t3 = c["top3"].get(ek) or {}
             L.append(f"| {eh} | " + " | ".join(f"{_f(cc[ak]['spearman'])} ({_f(cc[ak]['kendall'])})" for ak, _ in ACT_COLS)
                      + f" | {t3.get('overlap', '—')}/{t3.get('k', 3)} | {t3.get('pick_routed_rank', '—')}/{t3.get('n', '—')} |")
+        ua = c.get("unrouted_auc") or {}
+        if any(v is not None for v in ua.values()):
+            nf = sum(r["actual"]["unrouted"] > 0 for r in ok)
+            L += ["", f"预测布不通：{nf}/{len(ok)} 个布局平均留下未布通连接。各项估计的 AUC（估计越大越可能布不通；"
+                  "0.5 = 随机，1 = 完全分开）：", "",
+                  "| " + " | ".join(eh for ek, eh in EST_COLS) + " |", "|" + "---|" * len(EST_COLS),
+                  "| " + " | ".join("—" if ua.get(ek) is None else f"{ua[ek]:.2f}" for ek, _ in EST_COLS) + " |"]
         res = c.get("resolution") or {}
         if res.get("est_score"):
             ks = list(res["est_score"])

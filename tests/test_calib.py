@@ -169,6 +169,16 @@ class Calib(unittest.TestCase):
         self.assertIsNone(calib.spearman([1, 1, 1], [1, 2, 3]))
         self.assertEqual(list(calib._rank([10, 20, 20, 30])), [0.0, 1.5, 1.5, 3.0])
 
+    def test_unrouted_auc(self):
+        self.assertEqual(calib.auc([1, 2, 3, 4], [False, False, True, True]), 1.0)
+        self.assertEqual(calib.auc([1, 2, 2, 4], [True, False, True, False]), 0.125)
+        self.assertIsNone(calib.auc([1, 2], [False, False]))
+        rows = [{"estimate": {"est_score": e}, "actual": {"score_route": 1, "unrouted": u}}
+                for e, u in [(1, 0), (2, 0), (3, 1.5), (4, 0.25)]]
+        ua = calib.unrouted_auc(rows)
+        self.assertEqual(ua["est_score"], 1.0)
+        self.assertEqual(ua["gr_overflow"], 0.5)  # missing -> 0 everywhere: no information
+
     def test_top_k_overlap(self):
         rows = [{"id": i, "estimate": {"e": e}, "actual": {"score_route": a}}
                 for i, (e, a) in enumerate([(1, 3), (2, 1), (3, 2), (4, 5), (5, 4)])]

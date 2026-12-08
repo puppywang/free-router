@@ -120,10 +120,14 @@ def freeze(cfg: dict, only=None, force=False) -> list:
 # ---------------------------------------------------------------------------------------------- router
 
 def find_router() -> str:
+    """The router to run: FREEROUTING_CLI (the native CLI, or a Freerouting .jar such as a fork build), else the
+    native CLI the MCP installed. A .jar is run with `java -jar` (see router_cmd)."""
     p = os.environ.get("FREEROUTING_CLI")
     if p:
         if not os.path.isfile(p):
             raise FileNotFoundError(f"FREEROUTING_CLI={p} does not exist")
+        if _is_jar(p):
+            find_java()  # fail early, not once per route
         return p
     roots = [os.environ.get("EASYEDA_MCP_ROUTERS")]
     if os.environ.get("LOCALAPPDATA"):
@@ -136,6 +140,33 @@ def find_router() -> str:
             return hits[0]
     raise FileNotFoundError(f"Freerouting {ROUTER_VERSION} CLI not found: run the MCP tool pcb_flow_router_setup "
                             "or set FREEROUTING_CLI")
+
+
+def _is_jar(p) -> bool:
+    return str(p).lower().endswith(".jar")
+
+
+def find_java() -> str:
+    """Java for a .jar router: FREEROUTING_JAVA (the java executable or a JDK / JRE home), else `java` on PATH.
+    Freerouting 2.6 needs Java 25; the PATH java may be older, so FREEROUTING_JAVA is the usual way."""
+    p = os.environ.get("FREEROUTING_JAVA")
+    if p:
+        if os.path.isdir(p):
+            p = os.path.join(p, "bin", "java" + (".exe" if os.name == "nt" else ""))
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"FREEROUTING_JAVA={os.environ['FREEROUTING_JAVA']}: no java executable there")
+        return p
+    p = shutil.which("java")
+    if not p:
+        raise FileNotFoundError("FREEROUTING_CLI is a .jar but no java found: set FREEROUTING_JAVA")
+    return p
+
+
+def router_cmd(exe) -> list:
+    """Command prefix that starts the router: the native CLI itself, or `java [FREEROUTING_JAVA_OPTS] -jar <jar>`."""
+    if _is_jar(exe):
+        return [find_java(), *os.environ.get("FREEROUTING_JAVA_OPTS", "").split(), "-jar", exe]
+    return [exe]
 
 
 def _hms(s):
@@ -167,7 +198,7 @@ ROUTER_FIXED = {"automatic_neckdown": "false"}
 
 def router_args(exe, dsn, ses, passes, timeout_s, optimize=False, params=None) -> list:
     budget = max(10, int(timeout_s) - 5)
-    args = [exe, "-de", dsn, "-do", ses, f"--router.autorouter.max_passes={passes}", f"--router.job_timeout={_hms(budget)}"]
+    args = [*router_cmd(exe), "-de", dsn, "-do", ses,f"--router.autorouter.max_passes={passes}", f"--router.job_timeout={_hms(budget)}"]
     if not optimize:
         args.append("--router.optimizer.enabled=false")
     args += ["--router.optimizer.max_threads=16", "--gui.enabled=false",

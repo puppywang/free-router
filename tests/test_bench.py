@@ -69,6 +69,32 @@ class Bench(unittest.TestCase):
                       bench.router_args("fr", "i", "o", 20, 125, params={"automatic_neckdown": "true"}))
         self.assertNotIn("--router.optimizer.enabled=false", bench.router_args("fr", "i", "o", 20, 125, optimize=True))
 
+    def test_router_jar_runs_with_java(self):
+        with tempfile.TemporaryDirectory() as d:
+            jar = os.path.join(d, "freerouting-fork.jar")
+            jdk = os.path.join(d, "jdk")
+            java = os.path.join(jdk, "bin", "java" + (".exe" if os.name == "nt" else ""))
+            _write(jar, "")
+            _write(java, "")
+            # FREEROUTING_JAVA may be the java executable or the JDK home; options go before -jar
+            for jv in (java, jdk):
+                env = {"FREEROUTING_CLI": jar, "FREEROUTING_JAVA": jv, "FREEROUTING_JAVA_OPTS": "-Xmx2g -Xss8m"}
+                with mock.patch.dict(os.environ, env):
+                    self.assertEqual(bench.find_router(), jar)
+                    a = bench.router_args(bench.find_router(), "in.dsn", "out.ses", 20, 125)
+                self.assertEqual(a[:6], [java, "-Xmx2g", "-Xss8m", "-jar", jar, "-de"])
+                self.assertIn("--router.automatic_neckdown=false", a)
+            # no FREEROUTING_JAVA: java from PATH
+            with mock.patch.dict(os.environ, {"FREEROUTING_CLI": jar}), \
+                    mock.patch.object(bench.shutil, "which", return_value="/usr/bin/java"):
+                os.environ.pop("FREEROUTING_JAVA", None)
+                os.environ.pop("FREEROUTING_JAVA_OPTS", None)
+                self.assertEqual(bench.router_args(jar, "i", "o", 20, 125)[:3], ["/usr/bin/java", "-jar", jar])
+            with mock.patch.dict(os.environ, {"FREEROUTING_CLI": jar, "FREEROUTING_JAVA": os.path.join(d, "nope")}):
+                self.assertRaises(FileNotFoundError, bench.find_router)
+        # the native CLI is still run directly
+        self.assertEqual(bench.router_args("fr.exe", "i", "o", 20, 125)[:2], ["fr.exe", "-de"])
+
     def test_score_gate(self):
         m = {"unrouted": 0, "vias_signal": 10, "vias_plane_fanout": 4, "total_mm": 100.0, "plane_net_trace_mm": 0.0,
              "plane_layer_signal_mm": 0.0, "detour_p90": 1.5,

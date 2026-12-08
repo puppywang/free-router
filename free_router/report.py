@@ -142,6 +142,13 @@ def summary_md(d: dict, top: int = 12) -> str:
     L.append(f"- decaps: {s.get('decaps_far', 0)}/{s.get('decaps', 0)} beyond limit, median {s.get('decap_dist_p50_mm')} mm, "
              f"max {s.get('decap_dist_max_mm')} mm · crystal max {s.get('crystal_dist_max_mm')} mm · "
              f"diff pairs {s.get('diff_pairs')}, worst skew {s.get('diff_worst_skew_mm')} mm")
+    si = m.get("si")
+    if si:
+        L.append(f"- signal integrity ({si.get('critical_nets')} critical nets): no reference {si['si_noref_mm']} mm "
+                 f"(critical {si['si_noref_crit_mm']}), split crossings {si['si_split']} (critical {si['si_split_crit']}), "
+                 f"slot crossings {si['si_slot']}, layer changes without return path **{si['si_return_missing']}**/"
+                 f"{si['si_return_checked']}, stubs {si['si_stubs']} ({si['si_stub_mm']} mm), via stubs {si['si_via_stubs']}, "
+                 f"diff layer mismatch {si['si_diff_layer_mm']} mm")
     L.append("")
     by_kind = {}
     for i in d["issues"]:
@@ -155,9 +162,12 @@ def summary_md(d: dict, top: int = 12) -> str:
         if i.get("nets"):
             L.append(f"- nets: {', '.join(i['nets'][:8])}" + (" …" if len(i["nets"]) > 8 else ""))
         det = {k: v for k, v in i.get("detail", {}).items()
-               if k not in ("problems", "isolated_pads", "related_parts", "load_caps_dist_mm")}
+               if k not in ("problems", "isolated_pads", "related_parts", "load_caps_dist_mm", "why", "events", "vias",
+                            "stubs", "len_by_layer_mm", "unpaired_vias")}
         if i.get("detail", {}).get("problems"):
             L.append(f"- problems: {'; '.join(i['detail']['problems'])}")
+        if i.get("detail", {}).get("why"):
+            L.append(f"- why: {i['detail']['why']}")
         if det:
             L.append("- detail: " + ", ".join(f"{k}={v}" for k, v in det.items() if v is not None))
         bl = i.get("blame", [])[:5]
@@ -311,7 +321,7 @@ def _routing_dependent(i: dict) -> bool:
     k, src = i["kind"], i.get("detail", {}).get("source")
     if k in ("detour", "congestion"):
         return src in (None, "routed")
-    return k in ("unrouted", "dangling_copper", "diffpair", "plane_net_traces")
+    return k in ("unrouted", "dangling_copper", "diffpair", "plane_net_traces") or k.startswith("si_")
 
 
 def diff_md(dd: dict) -> str:

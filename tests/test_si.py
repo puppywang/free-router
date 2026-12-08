@@ -5,6 +5,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from free_router.analyze import analyze  # noqa: E402
+from free_router.bench import si_md  # noqa: E402
 from free_router.model import Board, Comp, Pad, Seg, Via  # noqa: E402
 from free_router.si import classify_nets, run_si, SI_DEFAULTS  # noqa: E402
 
@@ -213,6 +215,32 @@ class TestDiffPair(unittest.TestCase):
         segs = [Seg("USB_DP", "Top", -600, 0, 600, 0, 5), Seg("USB_DM", "Top", -600, 12, 600, 12, 5)]
         res = run_si(board(usb_parts(), segs, pours=SOLID))
         self.assertEqual(res["issues"], [])
+
+
+class TestIntegration(unittest.TestCase):
+    def test_analyze_adds_si_issues_when_routed(self):
+        segs = [Seg("USB_DP", "Top", -600, 0, 600, 0, 5), Seg("SIG", "Inner1", 0, -500, 0, 500, 6)]
+        b = board(usb_parts(), segs, pours=SOLID)
+        rep = analyze(b, {"engine": "proxy", "whatif": False})
+        si = [i for i in rep["issues"] if i["kind"] == "si_reference"]
+        self.assertEqual(len(si), 1)
+        self.assertTrue(si[0]["id"].startswith("SR"))
+        self.assertIn("why", si[0]["detail"])
+        self.assertEqual(rep["metrics"]["si"]["si_slot"], 1)
+        self.assertIn("si_reference", rep["meta"]["checks"])
+        rep = analyze(b, {"engine": "proxy", "whatif": False, "si": False})
+        self.assertFalse(any(i["kind"].startswith("si_") for i in rep["issues"]))
+        self.assertNotIn("si", rep["metrics"])
+        self.assertNotIn("si_reference", rep["meta"]["checks"])
+
+    def test_bench_summary_table_marks_regressions(self):
+        base = {"rc": {"name": "rc", "metrics": {"si": {"si_return_missing": 2, "si_noref_mm": 3.0}}}}
+        doc = {"cases": [{"name": "rc", "metrics": {"si": {"si_return_missing": 3, "si_noref_mm": 1.0}}}]}
+        md = "\n".join(si_md(doc, base))
+        self.assertIn("信号完整性", md)
+        self.assertIn("**3 (+1)**", md)
+        self.assertIn("1.00 (-2.0)", md)
+        self.assertEqual(si_md({"cases": [{"name": "x", "metrics": {"si": None}}]}, {}), [])
 
 
 if __name__ == "__main__":

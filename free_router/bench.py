@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .analyze import analyze
 from .io_easyeda import load_board
 from .semantic import diffpair_analysis
+from .si import si_metrics
 
 MIL2MM = 0.0254
 
@@ -234,7 +235,8 @@ def fab_min_width(floorplan) -> float:
 
 def metrics_for(board_path, floorplan, sch, ses, dsn) -> dict:
     board = load_board(board_path, ses, floorplan, dsn, sch)
-    rep = analyze(board, {"engine": "proxy", "whatif": False, "plane_trace_min_mm": 0.0})
+    # SI runs separately below (reported, not scored), so "issues" / "severity" stay comparable with older results
+    rep = analyze(board, {"engine": "proxy", "whatif": False, "plane_trace_min_mm": 0.0, "si": False})
     r = rep["metrics"]["routing"] or {}
     plane_net_mm = sum(sum(i["detail"]["trace_mm_by_layer"].values()) for i in rep["issues"] if i["kind"] == "plane_net_traces")
     plane_layers = {l for ls in board.planes.values() for l in ls if _inner(l)}
@@ -258,6 +260,7 @@ def metrics_for(board_path, floorplan, sch, ses, dsn) -> dict:
         "detour_p50": r.get("detour_p50"), "detour_p90": r.get("detour_p90"),
         "diff_pairs": pairs,
         "issues": len(rep["issues"]), "severity": round(sum(i["severity"] for i in rep["issues"]), 2),
+        "si": si_metrics(board),  # signal-integrity counts (free_router/si.py); reported, not part of the score
     }
 
 
@@ -435,7 +438,38 @@ def summary_md(doc: dict, baseline: dict | None = None) -> str:
         lines += ["", "## 差分对", "", "| 板 | 对 | 长度差 mm（预算） | P/N 过孔 | 耦合比例 |", "|---|---|---|---|---|"]
         for n, p in pairs:
             lines.append(f"| {n} | {p['p']} / {p['n']} | {p['skew_mm']}（{p['budget_mm']}） | {p['vias_p']} / {p['vias_n']} | {p['coupling']:.0%} |")
+    lines += si_md(doc, base)
     return "\n".join(lines) + "\n"
+
+
+SI_COLS = [("si_noref_crit_mm", "关键网络无参考 mm"), ("si_noref_mm", "全部无参考 mm"), ("si_split_crit", "关键跨分割"),
+           ("si_slot_crit", "关键跨缝隙"), ("si_return_missing", "换层缺回流"), ("si_stub_mm", "残桩 mm"),
+           ("si_via_stubs", "过孔残桩"), ("si_diff_layer_mm", "差分 P/N 不同层 mm")]
+
+
+def si_md(doc: dict, base: dict) -> list:
+    """Signal-integrity table of a bench summary (reported, not scored); worse than the baseline in bold."""
+    rows = [r for r in doc["cases"] if (r.get("metrics") or {}).get("si")]
+    if not rows:
+        return []
+    out = ["", "## 信号完整性（只报告，不计入综合分）", "",
+           "| 板 | " + " | ".join(h for _, h in SI_COLS) + " |", "|---|" + "---|" * len(SI_COLS)]
+    for r in rows:
+        cur = r["metrics"]["si"]
+        prev = ((base.get(r["name"]) or {}).get("metrics") or {}).get("si") or {}
+        cells = []
+        for k, _ in SI_COLS:
+            v, b = cur.get(k), prev.get(k)
+            c = _fmt(v)
+            if b is not None and v is not None and abs(v - b) > 1e-9:
+                d = v - b
+                c = f"{c} ({d:+.1f})" if isinstance(d, float) else f"{c} ({d:+d})"
+                c = f"**{c}**" if d > 0 else c
+            cells.append(c)
+        out.append(f"| {r['name']} | " + " | ".join(cells) + " |")
+    out += ["", "关键网络：差分对、时钟、USB 等高速网络。换层缺回流：关键网络过孔两侧的参考平面不同，附近又没有回流过孔"
+            "或缝合电容。规则见 README「信号完整性检查」。"]
+    return out
 
 
 def read_results(path: str) -> dict:

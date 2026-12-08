@@ -323,6 +323,17 @@ class Analyzer:
                 return t
         return None
 
+    def _near_target(self, c, pad):
+        """Legal pose of part c just outside the pin row of pad (as decap placement does), or None."""
+        if c.is_two_pin:
+            return decap_target(self.b, c, pad)[0]
+        from .escape import side_of
+        ox, oy = outward(side_of(self.b.comps[pad.comp], pad))
+        half = max(c.bbox[2] - c.bbox[0], c.bbox[3] - c.bbox[1]) / 2
+        off = max(pad.w, pad.h) / 2 + 25 + half
+        return find_legal_near(self.b, c, pad.x + ox * off, pad.y + oy * off, [c.rot, (c.rot + 90) % 360],
+                               step=10.0, radius=250.0)[0]
+
     def _issues_constraints(self):
         """Accepted constraints the current placement violates, with a fix where one is obvious."""
         if self.cidx is None:
@@ -342,7 +353,7 @@ class Analyzer:
                     also = moved[ref]
                 elif _movable(b, ref):
                     tgt = b.pad(v["target_pad"])
-                    tc, _ = decap_target(b, b.comps[ref], tgt)
+                    tc = self._near_target(b.comps[ref], tgt)
                     if tc is not None:
                         mv = [{"ref": ref, "x": tc.x, "y": tc.y, "rot": tc.rot}]
                         after = self.cidx.amounts(with_moves(b, mv), [ref]).get(c["id"], 0.0)

@@ -398,12 +398,25 @@ class ConstraintIndex:
         return out
 
     def worsened(self, before: Board, after: Board, refs, tol: float = 1.0) -> list:
-        """Constraints whose amount grows by more than tol mil when going from before to after (refs moved):
-        [(constraint, amount_before, amount_after)]."""
-        a, b = self.amounts(before, refs), self.amounts(after, refs)
-        by_id = {c["id"]: c for c in self.constraints}
-        return [(by_id[cid], round(a.get(cid, 0.0), 1), round(v, 1)) for cid, v in b.items()
-                if v > a.get(cid, 0.0) + tol]
+        """Constraints a move of refs (before -> after) newly violates or makes worse:
+        [(constraint, amount_before, amount_after)] (amounts over the flagged terms, mil).
+
+        A term counts if it was satisfied and is now violated by more than tol, or if it grows by more than tol
+        and its own subject moved (the near / orient part, the part intruding a keepout or channel). Moving the
+        other end of an already violated rule (e.g. an IC whose far-away decap is the part that has to move) is
+        not counted."""
+        refs = set(refs)
+        flagged: dict = {}
+        for tid in self.touched(refs):
+            x, y = self._eval(before, tid), self._eval(after, tid)
+            if y <= tol or y <= x + tol:
+                continue
+            if x > 0 and self.terms[tid][2] not in refs:
+                continue
+            k = self.terms[tid][1]
+            fa, fb = flagged.get(k, (0.0, 0.0))
+            flagged[k] = (fa + x, fb + y)
+        return [(self.constraints[k], round(x, 1), round(y, 1)) for k, (x, y) in sorted(flagged.items())]
 
     # -- full check
     def check(self, board: Board) -> list:

@@ -399,6 +399,9 @@ free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/ro
 
 - `bench/cases.local.json` 和 `bench/fixtures/` 都含板子数据，已被 `.gitignore` 忽略。
 - Freerouting 从 `FREEROUTING_CLI` 或 MCP 的安装目录（`pcb_flow_router_setup`）查找。
+  - `FREEROUTING_CLI` 也可以指向一个 `.jar`（例如自己编译的 Freerouting 分支），这时用 `java -jar` 运行。
+  - Java 取 `FREEROUTING_JAVA`（java 可执行文件或 JDK 目录），没有就用 PATH 上的 `java`。Freerouting 2.6 要 Java 25。
+  - `FREEROUTING_JAVA_OPTS` 里的 JVM 参数（空格分隔，如 `-Xmx4g`）放在 `-jar` 前面。
 - 每块板都有硬超时，超时后连同子进程一起结束。
 - `--set KEY=VALUE` 原样传给 Freerouting，作为 `--router.KEY=VALUE`。可调的项见 `%APPDATA%\freerouting\freerouting.json` 的 `router` 部分，例如：
   - `scoring.via_costs`、`scoring.plane_via_costs`、`scoring.start_ripup_costs`；

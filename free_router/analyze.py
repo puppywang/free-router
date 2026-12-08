@@ -14,6 +14,7 @@ import numpy as np
 
 from . import __version__
 from . import constraints as cons
+from . import history as hist
 from .congestion import Grid, hotspots, mst_edges, routed_map, routing_nets, rudy_map, total_overflow
 from .copper import CopperGraph, connectivity_report, net_routed_length
 from .crossing import airwires, crossing_summary, crossings
@@ -69,9 +70,14 @@ DEFAULTS = {
     "gr_verify_top": 2,       # proxy-screened candidates per part verified by global routing
     "plane_trace_min_mm": 30.0,
     "bundle_max": 8,          # moves in the recommended jointly-legal bundle
+    "history_tol_mil": 20.0,  # a suggestion matches a tried move (analyze --history) within this distance
     # "decap_owner": {"C30": "U3"} or {"C30": "U3.5"}  -- which IC (pin) a decoupling cap serves
     # "decap_ignore": ["C26"]                           -- caps that are not decoupling (filters, bulk elsewhere)
 }
+
+# issue kinds whose move suggestions follow from a rule (distance to a pin, a free escape band, a pair layout, an
+# accepted constraint) rather than from a routing gain: a tabu match demotes them instead of dropping them
+RULE_DRIVEN = ("decap_loop", "crystal", "pin_escape", "diffpair", "constraint")
 
 # issue kinds this version can report (diff uses it to tell "new problem" from "new check")
 CHECKS = ("unrouted", "dangling_copper", "congestion", "crossing", "pin_escape", "decap_loop", "crystal", "diffpair",
@@ -108,6 +114,11 @@ class Analyzer:
         self.constraints = cons.load((spec_c if isinstance(spec_c, list) else []) + list(extra), self.cwarn)
         self.cidx = cons.index(board, self.constraints, self.cwarn) if self.constraints else None
         self.rejected: list = []  # suggestions dropped because they would violate an accepted constraint
+        # tabu memory (analyze --history / cfg "history": a path or an already loaded history)
+        h = self.cfg.pop("history", None)
+        self.history_path = h if isinstance(h, str) else None
+        self.history = hist.load(h) if isinstance(h, str) else (h or hist.empty())
+        self.tabu: list = []  # suggestions that match a move tried before without improvement
 
     # ------------------------------------------------------------------ helpers
     def _t(self, name, t0):
@@ -245,16 +256,29 @@ class Analyzer:
     def _filter_suggestions(self, issue, suggs):
         """Drop moves that would newly violate (or worsen) an accepted constraint; a group (crystal + load caps)
         is judged together and dropped together."""
-        if self.cidx is None:
+        if self.cidx is None and not self.history["entries"]:
             return suggs
         groups = defaultdict(list)
         for s in suggs:
             if s.get("action") in ("move", "move_rotate") and s.get("ref") in self.b.comps:
                 groups[s.get("group") or id(s)].append(s)
-        drop = set()
+        drop, demote = set(), set()
         for g in groups.values():
             mv = [{"ref": s["ref"], "x": s["x"], "y": s["y"], "rot": s["rot"]} for s in g]
-            bad = self.cidx.worsened(self.b, with_moves(self.b, mv), [m["ref"] for m in mv])
+            bad = self.cidx.worsened(self.b, with_moves(self.b, mv), [m["ref"] for m in mv]) if self.cidx else []
+            tried = [e for e in (hist.match(self.history, m, self.cfg["history_tol_mil"]) for m in mv)
+                     if e is not None and e.get("verdict") in ("worse", "tie")]
+            if tried and not bad:
+                e = tried[0]
+                info = {"verdict": e["verdict"], "source": e.get("source"), "time": e.get("time"),
+                        "delta": e.get("delta") or {}, "moves_in_entry": len(e.get("moves", []))}
+                action = "demoted" if issue["kind"] in RULE_DRIVEN else "dropped"
+                (demote if action == "demoted" else drop).update(id(s) for s in g)
+                for s in g:
+                    if action == "demoted":
+                        s["tabu"] = info
+                    self.tabu.append({"_issue": issue, "ref": s["ref"], "to": {"x": s["x"], "y": s["y"], "rot": s["rot"]},
+                                      "why": s.get("why"), "action": action, **info})
             if bad:
                 drop |= {id(s) for s in g}
                 for s in g:
@@ -262,10 +286,14 @@ class Analyzer:
                                           "why": s.get("why"), "violates": [
                                               {"constraint": c["id"], "type": c["type"], "before_mil": a, "after_mil": b}
                                               for c, a, b in bad]})
-        return [s for s in suggs if id(s) not in drop]
+        keep = [s for s in suggs if id(s) not in drop]
+        return [s for s in keep if id(s) not in demote] + [s for s in keep if id(s) in demote]
 
     def _bundle_veto(self, unit, trial, new_pose):
         """Extra bundle filter (hook in _suggested_moves): reason to skip this unit, or None."""
+        tabu = [m for m in unit if m.get("_s", {}).get("tabu")]
+        if tabu:
+            return f"tried before without improvement ({tabu[0]['_s']['tabu']['verdict']}, history)"
         if self.cidx is not None:
             bad = self.cidx.worsened(self.b, trial, list(new_pose))
             if bad:
@@ -466,7 +494,7 @@ class Analyzer:
         for i in self.issues:
             if "_also" in i.get("detail", {}):
                 i["detail"]["see_issue"] = i["detail"].pop("_also")["id"]
-        for x in self.rejected:
+        for x in self.rejected + self.tabu:
             if "_issue" in x:
                 x["issue"] = x.pop("_issue")["id"]
         # a rule that is already an accepted constraint is not proposed again; the rest get ids for `rules accept`
@@ -489,7 +517,8 @@ class Analyzer:
                      "board": {"outline": _rect(b.outline), "layers": b.layers, "planes": b.planes,
                                "fixed": sorted(r for r, c in b.comps.items() if c.fixed)},
                      "timing_s": self.timing, "checks": list(CHECKS),
-                     "engine": cfg["engine"], "has_schematic": bool(b.sch)},
+                     "engine": cfg["engine"], "has_schematic": bool(b.sch),
+                     "history": {"path": self.history_path, "entries": len(self.history["entries"])}},
             "metrics": metrics,
             "issues": self.issues,
             "rules_proposed": self.rules,
@@ -499,6 +528,7 @@ class Analyzer:
                             "routing_rules": cons.routing_rules(self.constraints), **cstat,
                             "warnings": self.cwarn},
             "rejected_by_constraint": [{k: v for k, v in x.items() if not k.startswith("_")} for x in self.rejected],
+            "tabu": self.tabu,
             "suggested_moves": moves,
             "bundle": bundle,
             "_maps": {"rudy": rudy, "routed": routed_util, "global": gr_util, "grid": self.grid},

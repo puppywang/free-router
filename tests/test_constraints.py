@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from free_router import constraints as cons  # noqa: E402
+from free_router import history as hist  # noqa: E402
 from free_router.analyze import Analyzer, analyze  # noqa: E402
 from free_router.report import summary_md, to_json  # noqa: E402
 from free_router.model import Board, Comp, Pad  # noqa: E402
@@ -278,6 +279,80 @@ class AnalyzerConstraints(unittest.TestCase):
         self.assertIn("K9", an._bundle_veto(unit, trial, pose))
         self.assertEqual(an.rejected[0]["ref"], "R2")
         self.assertIsNone(an._bundle_veto(unit, wm(b, [{"ref": "R2", "x": -170, "y": 0}]), {"R2": {}}))
+
+
+def decap_board():
+    pins = [(1, "+3V3", -100, 60), (2, "GND", -100, 20), (3, "SIG", -100, -20), (4, "SIG2", -100, -60),
+            (5, "A", 100, 60), (6, "B", 100, 20), (7, "C", 100, -20), (8, "D", 100, -60)]
+    ic = comp("U1", 0, 0, pins, fp="SOIC", size=(160, 200), fixed=True)
+    cap = comp("C1", 600, 600, [(1, "+3V3", -30, 0), (2, "GND", 30, 0)], fp="C0603", size=(90, 50))
+    return board([ic, cap])
+
+
+class History(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "sub", "history.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_record_and_load(self):
+        self.assertEqual(hist.load(self.path), {"version": 1, "entries": []})
+        e = hist.record(self.path, [{"ref": "U2", "x": 400, "y": 0, "rot": 180}], "worse", "verify",
+                        score_route=3.5, note="vias +4")
+        hist.record(self.path, {"moves": [{"ref": "C1", "x": -150, "y": 60}]}, "better", "diff")
+        h = hist.load(self.path)
+        self.assertEqual(len(h["entries"]), 2)
+        self.assertEqual(h["entries"][0], e)
+        self.assertEqual(e["delta"], {"score_route": 3.5, "note": "vias +4"})
+        self.assertEqual(os.listdir(os.path.dirname(self.path)), ["history.json"])  # no temp file left behind
+        with self.assertRaises(ValueError):
+            hist.record(self.path, [{"ref": "U2", "x": 0, "y": 0}], "meh", "verify")
+        with self.assertRaises(ValueError):
+            hist.record(self.path, [], "worse", "verify")
+        self.assertEqual(len(hist.load(self.path)["entries"]), 2)
+
+    def test_match(self):
+        h = {"version": 1, "entries": [
+            {"moves": [{"ref": "U2", "x": 400, "y": 0, "rot": 180}], "verdict": "worse"},
+            {"moves": [{"ref": "C1", "x": 100, "y": 0}, {"ref": "C2", "x": 0, "y": 0, "rot": 90}], "verdict": "tie"},
+            {"moves": [{"ref": "U2", "x": 405, "y": 5, "rot": 180}], "verdict": "better"}]}
+        self.assertEqual(hist.match(h, {"ref": "U2", "x": 410, "y": 10, "rot": 180})["verdict"], "better")  # newest
+        self.assertIsNone(hist.match(h, {"ref": "U2", "x": 400, "y": 0, "rot": 0}))
+        self.assertIsNone(hist.match(h, {"ref": "U2", "x": 440, "y": 0, "rot": 180}))
+        self.assertEqual(hist.match(h, {"ref": "U2", "x": 430, "y": 0, "rot": 180}, pos_tol_mil=30)["verdict"], "better")
+        self.assertEqual(hist.match(h, {"ref": "C1", "x": 110, "y": 0, "rot": 270})["verdict"], "tie")  # rot not given
+        self.assertEqual(hist.match(h, {"ref": "C2", "x": 0, "y": 0, "rot": 450})["verdict"], "tie")
+        self.assertIsNone(hist.match(h, {"ref": "R1", "x": 0, "y": 0}))
+        self.assertIsNone(hist.match(hist.empty(), {"ref": "U2", "x": 400, "y": 0}))
+
+    def test_gain_driven_suggestion_is_dropped(self):
+        rep = run(twisted())
+        s = [s for i in rep["issues"] for s in i["suggestions"]][0]
+        hist.record(self.path, [{"ref": s["ref"], "x": s["x"], "y": s["y"], "rot": s["rot"]}], "worse", "verify",
+                    score_route=2.0)
+        rep2 = run(twisted(), history=self.path)
+        self.assertEqual([s for i in rep2["issues"] for s in i["suggestions"]], [])
+        self.assertEqual([(t["issue"], t["ref"], t["action"], t["verdict"]) for t in rep2["tabu"]],
+                         [("XB1", "U2", "dropped", "worse")])
+        self.assertEqual(rep2["meta"]["history"]["entries"], 1)
+        hist.record(self.path, [{"ref": s["ref"], "x": s["x"], "y": s["y"], "rot": s["rot"]}], "better", "diff")
+        self.assertEqual(run(twisted(), history=self.path)["tabu"], [])  # the newest verdict counts
+
+    def test_rule_driven_suggestion_is_demoted_and_left_out_of_the_bundle(self):
+        rep = run(decap_board())
+        s = [s for i in rep["issues"] for s in i["suggestions"] if s.get("action") in ("move", "move_rotate")][0]
+        self.assertEqual(rep["bundle"]["moves"][0]["ref"], "C1")
+        h = {"version": 1, "entries": [{"moves": [{"ref": "C1", "x": s["x"] + 5, "y": s["y"], "rot": s["rot"]}],
+                                        "verdict": "tie", "source": "manual", "time": "t"}]}
+        rep2 = run(decap_board(), history=h)
+        dl = [i for i in rep2["issues"] if i["kind"] == "decap_loop"][0]
+        self.assertEqual(dl["suggestions"][-1]["tabu"]["verdict"], "tie")
+        self.assertEqual(rep2["tabu"][0]["action"], "demoted")
+        self.assertEqual(rep2["bundle"]["moves"], [])
+        self.assertIn("tried before", rep2["bundle"]["skipped"][0]["reason"])
+        self.assertIn("TRIED BEFORE: tie", summary_md(rep2))
 
 
 if __name__ == "__main__":

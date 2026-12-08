@@ -801,11 +801,11 @@ def run_si(board: Board, cfg: dict | None = None) -> dict:
                          "noref_mm": round(s["noref_mm"], 2), "split": s["split"], "split_mm": round(s["split_mm"], 2),
                          "slot": s["slot"], "powerref_mm": round(s["powerref_mm"], 1), "coplanar_mm": round(s["coplanar_mm"], 1),
                          "ref_nets_mm": {k: round(v, 1) for k, v in sorted(s["ref_nets"].items())}}
-        if s["split"] == 0 and s["noref_mm"] < cfg["si_noref_min_mm"]:
+        if not s["split"] and not (s["slot"] and crit(net)) and s["noref_mm"] < cfg["si_noref_min_mm"]:
             continue
         evs = sorted(s["events"], key=lambda e: (e["kind"] != "split", -e["len_mm"]))
         w = c["weight"]
-        sev = w * min(1.0, 0.4 * s["split"] + 0.05 * s["slot"] + s["noref_mm"] / 10.0)
+        sev = w * min(1.0, 0.4 * s["split"] + 0.15 * s["slot"] + s["noref_mm"] / 10.0)
         top = evs[0]
         if top["kind"] == "split":
             why = (f"{net} 在 {top['layer']} 上跨过 {top['ref']} 的 {'/'.join(top['nets'])} 平面分割"

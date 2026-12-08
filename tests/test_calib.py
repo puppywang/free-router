@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from free_router import calib  # noqa: E402
 from free_router.io_easyeda import load_board  # noqa: E402
-from free_router.placement import transformed  # noqa: E402
+from free_router.placement import rect_overlap, transformed  # noqa: E402
 
 # two parts on a 1000 x 600 mil board; DSN frame = lower-left origin (board centre at 500, 300)
 BOARD = {"comps": [
@@ -106,6 +106,60 @@ class Calib(unittest.TestCase):
             self.assertIn("est_score", e)
             self.assertGreater(e["gr_wire_mm"], 0)
 
+    def _board(self, d):
+        fx = _fixture(d)
+        return fx, load_board(os.path.join(fx, "board.json"), None, os.path.join(fx, "floorplan.json"),
+                              os.path.join(fx, "route_raw.dsn"))
+
+    def test_squeeze_pulls_parts_to_the_centroid(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, b = self._board(d)
+            moved = {}
+            stuck = calib._squeeze(b, 0.5, moved)
+            self.assertEqual(stuck, [])
+            self.assertEqual(sorted(moved), ["R1", "R2"])
+            self.assertEqual((b.comps["R1"].x, b.comps["R1"].y), (-100.0, 0.0))
+            self.assertEqual((b.comps["R2"].x, b.comps["R2"].y), (100.0, 0.0))
+            self.assertEqual(moved["R1"].x, -200.0)  # original pose kept for the fixture writer
+
+    def test_squeeze_keeps_parts_apart_and_fixed_parts_put(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, b = self._board(d)
+            moved = {}
+            calib._squeeze(b, 0.0, moved)  # both targets are the centre: R1 (first by name) takes it, R2 moves aside
+            r1, r2 = b.comps["R1"], b.comps["R2"]
+            self.assertEqual((r1.x, r1.y), (0.0, 0.0))
+            self.assertEqual(rect_overlap(r1.bbox, r2.bbox, 8.0), 0.0)
+            self.assertLess(abs(r2.x) + abs(r2.y), 100.0)
+            _, b = self._board(d + "/again")
+            b.comps["R2"].fixed = True
+            moved = {}
+            calib._squeeze(b, 0.5, moved, centre=(0.0, 0.0))
+            self.assertEqual(sorted(moved), ["R1"])
+            self.assertEqual(b.comps["R1"].x, -100.0)
+
+    def test_dense_squeeze_overlaps_bodies_but_keeps_pads_apart(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, b = self._board(d)
+            calib._squeeze(b, 0.0, {}, margin=-30.0)
+            r1, r2 = b.comps["R1"], b.comps["R2"]
+            self.assertEqual((r1.x, r1.y), (0.0, 0.0))
+            self.assertGreater(rect_overlap(r1.bbox, r2.bbox), 0.0)  # bodies overlap ...
+            gap = min(max(abs(p.x - q.x) - (p.w + q.w) / 2, abs(p.y - q.y) - (p.h + q.h) / 2)
+                      for p in r1.pads for q in r2.pads)
+            self.assertGreaterEqual(gap, calib._pad_gap(b))  # ... pads do not
+            self.assertLess(gap, 30.0)
+
+    def test_squeeze_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            vs = calib.make_variants("t", _fixture(d), d, plan="squeeze")
+            self.assertEqual([v["kind"] for v in vs], ["base"] + ["squeeze"] * len(calib.SQUEEZE_PLAN))
+            self.assertEqual([v["strength"] for v in vs[1:]], [s for _, s, _ in calib.SQUEEZE_PLAN])
+            self.assertTrue(all(v["moved"] == ["R1", "R2"] and v["stuck"] == [] for v in vs[1:]))
+            nb = load_board(os.path.join(vs[1]["dir"], "board.json"), None,
+                            os.path.join(vs[1]["dir"], "floorplan.json"), os.path.join(vs[1]["dir"], "route_raw.dsn"))
+            self.assertEqual(nb.comps["R1"].x, -200.0 * calib.SQUEEZE_PLAN[0][1][0])
+
     def test_rank_statistics(self):
         x = [1, 2, 3, 4, 5]
         self.assertEqual(calib.spearman(x, [2, 4, 6, 8, 10]), 1.0)
@@ -114,6 +168,16 @@ class Calib(unittest.TestCase):
         self.assertEqual(calib.kendall([1, 2, 3], [1, 3, 2]), round(1 / 3, 3))
         self.assertIsNone(calib.spearman([1, 1, 1], [1, 2, 3]))
         self.assertEqual(list(calib._rank([10, 20, 20, 30])), [0.0, 1.5, 1.5, 3.0])
+
+    def test_unrouted_auc(self):
+        self.assertEqual(calib.auc([1, 2, 3, 4], [False, False, True, True]), 1.0)
+        self.assertEqual(calib.auc([1, 2, 2, 4], [True, False, True, False]), 0.125)
+        self.assertIsNone(calib.auc([1, 2], [False, False]))
+        rows = [{"estimate": {"est_score": e}, "actual": {"score_route": 1, "unrouted": u}}
+                for e, u in [(1, 0), (2, 0), (3, 1.5), (4, 0.25)]]
+        ua = calib.unrouted_auc(rows)
+        self.assertEqual(ua["est_score"], 1.0)
+        self.assertEqual(ua["gr_overflow"], 0.5)  # missing -> 0 everywhere: no information
 
     def test_top_k_overlap(self):
         rows = [{"id": i, "estimate": {"e": e}, "actual": {"score_route": a}}

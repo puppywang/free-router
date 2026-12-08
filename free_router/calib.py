@@ -10,6 +10,9 @@ written as its own fixture (board.json and route_raw.dsn moved together), then
   * routed: Freerouting 2.6, several routing-order seeds, scored like `bench run` (mean over the seeds).
 
 The report gives rank correlations (Spearman, Kendall) between every estimate and the routed results, per board.
+
+`--plan squeeze` replaces the variants by a congestion family: the unfixed parts pulled toward their centroid at
+several strengths, down to bodies overlapping while the pads keep the router clearance (see SQUEEZE_PLAN).
 """
 from __future__ import annotations
 
@@ -28,7 +31,7 @@ import numpy as np
 from . import bench
 from .analyze import ROUTE_COST_WEIGHTS, analyze
 from .io_easyeda import load_board
-from .placement import find_legal_near, transformed
+from .placement import _spiral, find_legal_near, transformed
 
 DEFAULT_PARAMS = {"scoring.default_undesired_direction_trace_cost": "1.25"}  # the MCP default since step 4
 SEED_KEY = "autorouter.item_order_seed"
@@ -37,6 +40,12 @@ SEED_KEY = "autorouter.item_order_seed"
 PLAN = [("jitter", (3, 60), 2), ("jitter", (6, 100), 2), ("jitter", (10, 150), 2), ("jitter", (15, 200), 2),
         ("jitter", (25, 250), 2), ("jitter", (40, 300), 2), ("swap", 1, 2), ("swap", 2, 2), ("swap", 4, 2),
         ("swap", 8, 2), ("mixed", ((10, 150), 3), 2)]
+# congestion: pull the unfixed parts toward their centroid; squeeze = (factor on the offsets, body margin mil).
+# Margin 8 keeps bodies apart as everywhere else; 0 lets them touch; below 0 they may overlap by that much while
+# every pad keeps the router clearance to other pads (router-legal, not courtyard-legal; see _spot).
+SQUEEZE_PLAN = [("squeeze", s, 1) for s in ((0.8, 8), (0.6, 8), (0.4, 8), (0.6, 0), (0.3, 0), (0.6, -8), (0.3, -8),
+                                             (0.6, -12), (0.3, -12), (0.6, -16), (0.3, -16), (0.3, -30))]
+PLANS = {"default": PLAN, "squeeze": SQUEEZE_PLAN}
 
 # estimate columns: (key, header); every one is "lower should mean a better routed result"
 EST_COLS = [("est_score", "估计布线代价"), ("est_v0", "旧估计（v0）"), ("gr_wire_mm", "全局布线线长"), ("gr_vias_signal", "全局信号过孔"),
@@ -167,25 +176,96 @@ def _swap(board, rng, n, moved):
         _apply(board, moved, b, transformed(cb, ca.x, ca.y, ca.rot))
 
 
+def _spot(board, comp, tx, ty, radius=150.0, step=10.0, margin=8.0, pad_gap=None):
+    """Nearest spot for comp around (tx, ty), same rotation. pad_gap None: placement.find_legal_near (bodies apart by
+    margin). Otherwise bodies may overlap by up to -margin (margin < 0) as long as every pad stays pad_gap away from
+    the pads of other parts (a dense, router-legal packing). Returns the moved Comp or None."""
+    if pad_gap is None:
+        return find_legal_near(board, comp, tx, ty, [comp.rot], step=step, radius=radius, margin=margin)[0]
+    d, dx, dy = _spiral(step, radius)
+    em = board.source.get("spec", {}).get("edge_margin", 40)
+    x0, y0, x1, y1 = board.outline
+    b = comp.bbox
+    bx0, by0, bx1, by1 = tx + dx + b[0] - comp.x, ty + dy + b[1] - comp.y, tx + dx + b[2] - comp.x, ty + dy + b[3] - comp.y
+    ok = (bx0 >= x0 + em) & (by0 >= y0 + em) & (bx1 <= x1 - em) & (by1 <= y1 - em)
+    reach = radius + max(b[2] - b[0], b[3] - b[1]) + pad_gap + 10
+    others = [c for c in board.comps.values() if c.ref != comp.ref and c.side == comp.side
+              and c.bbox[0] < tx + reach and c.bbox[2] > tx - reach and c.bbox[1] < ty + reach and c.bbox[3] > ty - reach]
+    if others:
+        O = np.array([c.bbox for c in others], float)
+        w = np.minimum(bx1[:, None], O[None, :, 2]) + margin - np.maximum(bx0[:, None], O[None, :, 0])
+        h = np.minimum(by1[:, None], O[None, :, 3]) + margin - np.maximum(by0[:, None], O[None, :, 1])
+        ok &= ~((w > 0) & (h > 0)).any(axis=1)
+        P = np.array([(p.x, p.y, p.w / 2, p.h / 2) for c in others for p in c.pads], float).reshape(-1, 4)
+        for p in comp.pads:  # pad rectangles closer than pad_gap on both axes = conflict
+            if not len(P):
+                break
+            px, py = tx + dx + p.x - comp.x, ty + dy + p.y - comp.y
+            gx = np.abs(px[:, None] - P[None, :, 0]) - p.w / 2 - P[None, :, 2]
+            gy = np.abs(py[:, None] - P[None, :, 1]) - p.h / 2 - P[None, :, 3]
+            ok &= ~((gx < pad_gap) & (gy < pad_gap)).any(axis=1)
+    i = np.flatnonzero(ok)
+    return transformed(comp, tx + dx[i[0]], ty + dy[i[0]]) if len(i) else None
+
+
+def _pad_gap(board) -> float:
+    """Smallest pad-to-pad gap a dense squeeze keeps: the board's largest net clearance + 2 mil, at least 8 mil."""
+    rules = board.source.get("spec", {}).get("net_rules") or {}
+    cl = [float(r.get("clearance") or 0) for r in rules.values() if isinstance(r, dict)] if isinstance(rules, dict) else []
+    return max(8.0, max(cl, default=0.0) + 2.0)
+
+
+def _squeeze(board, factor, moved, centre=None, margin=8.0) -> list:
+    """Pull every unfixed part toward centre (default: centroid of the unfixed parts) so that its offset shrinks to
+    factor; nearest parts first, each legalised with _spot (same rotation; margin as there, pads checked when
+    margin < 8). A part with no legal spot near its target tries points further out on the way back to where it was
+    (so a crowded centre compacts instead of leaving holes). Returns the parts that found no spot and stayed put."""
+    pad_gap = _pad_gap(board) if margin < 8 else None
+    refs = _movable(board)
+    if not refs:
+        return []
+    if centre is None:
+        centre = (float(np.mean([board.comps[r].x for r in refs])), float(np.mean([board.comps[r].y for r in refs])))
+    cx, cy = centre
+    stuck = []
+    for ref in sorted(refs, key=lambda r: (math.hypot(board.comps[r].x - cx, board.comps[r].y - cy), r)):
+        c = board.comps[ref]
+        tx, ty = cx + factor * (c.x - cx), cy + factor * (c.y - cy)
+        if abs(tx - c.x) < 1e-6 and abs(ty - c.y) < 1e-6:
+            continue
+        nc = None
+        for t in (0.0, 0.2, 0.4, 0.6, 0.8):  # fraction of the way back toward the original position
+            nc = _spot(board, c, tx + t * (c.x - tx), ty + t * (c.y - ty), margin=margin, pad_gap=pad_gap)
+            if nc is not None:
+                break
+        if nc is None:
+            stuck.append(ref)
+        elif (nc.x, nc.y) != (c.x, c.y):
+            _apply(board, moved, ref, nc)
+    return stuck
+
+
 def _apply(board, moved, ref, nc):
     if ref not in moved:
         moved[ref] = board.comps[ref]  # original pose
     board.comps[ref] = nc
 
 
-def make_variants(case_name: str, fixture: str, out_dir: str, seed: int = 0) -> list:
-    """Write the variant fixtures for one case; returns [{"id", "kind", "strength", "dir", "moved"}]."""
+def make_variants(case_name: str, fixture: str, out_dir: str, seed: int = 0, plan: str = "default") -> list:
+    """Write the variant fixtures for one case; returns [{"id", "kind", "strength", "dir", "moved", "stuck"}].
+    plan: a key of PLANS; the squeeze plan has no suggested-bundle variant."""
     geo = FixtureGeometry(fixture)
     sch = os.path.join(fixture, "sch.json")
     base = load_board(os.path.join(fixture, "board.json"), None, os.path.join(fixture, "floorplan.json"),
                       os.path.join(fixture, "route_raw.dsn"), sch if os.path.isfile(sch) else None)
     rng = np.random.default_rng(seed)
     specs = [("base", None, {})]
-    rep = analyze(base, {"engine": "global"})
-    sug = rep["bundle"].get("moves") or []
-    if sug:
-        specs.append(("suggested", len(sug), {"moves": sug}))
-    for kind, strength, reps in PLAN:
+    if plan == "default":
+        rep = analyze(base, {"engine": "global"})
+        sug = rep["bundle"].get("moves") or []
+        if sug:
+            specs.append(("suggested", len(sug), {"moves": sug}))
+    for kind, strength, reps in PLANS[plan]:
         for _ in range(reps):
             specs.append((kind, strength, {}))
     out = []
@@ -193,6 +273,7 @@ def make_variants(case_name: str, fixture: str, out_dir: str, seed: int = 0) -> 
         b = copy.copy(base)
         b.comps = dict(base.comps)
         moved: dict = {}
+        stuck: list = []
         if kind == "suggested":
             for m in extra["moves"]:
                 _apply(b, moved, m["ref"], transformed(b.comps[m["ref"]], m.get("x"), m.get("y"), m.get("rot")))
@@ -203,12 +284,14 @@ def make_variants(case_name: str, fixture: str, out_dir: str, seed: int = 0) -> 
         elif kind == "mixed":
             _jitter(b, rng, *strength[0], moved)
             _swap(b, rng, strength[1], moved)
+        elif kind == "squeeze":
+            stuck = _squeeze(b, strength[0], moved, margin=strength[1])
         vid = f"{case_name}-{i:02d}-{kind}"
         d = os.path.join(out_dir, "variants", vid)
         mv = {r: ((b.comps[r].rot - old.rot) % 360, old, b.comps[r]) for r, old in moved.items()}
         geo.write(d, mv, b)
         out.append({"id": vid, "case": case_name, "kind": kind, "strength": strength, "dir": d,
-                    "moved": sorted(moved)})
+                    "moved": sorted(moved), "stuck": sorted(stuck)})
     return out
 
 
@@ -370,9 +453,26 @@ def top_k_overlap(rows: list, est_key: str, k: int = 3) -> dict:
             "pick_routed_rank": 1 + [r["id"] for r in by_act].index(by_est[0]["id"]), "n": len(ok)}
 
 
+def auc(score, label) -> float | None:
+    """Probability that a positive scores above a negative (ties count half); None without both classes."""
+    pos = [s for s, l in zip(score, label) if l]
+    neg = [s for s, l in zip(score, label) if not l]
+    if not pos or not neg:
+        return None
+    return round(sum((p > n) + 0.5 * (p == n) for p in pos for n in neg) / (len(pos) * len(neg)), 3)
+
+
+def unrouted_auc(rows: list) -> dict:
+    """Per estimate: AUC for "some connection left unrouted" (mean over the seeds > 0); higher estimate = predicted
+    failure. None when every variant routes (or none does)."""
+    ok = [r for r in rows if "score_route" in r["actual"]]
+    fail = [r["actual"]["unrouted"] > 0 for r in ok]
+    return {k: auc([r["estimate"].get(k) or 0 for r in ok], fail) for k, _ in EST_COLS}
+
+
 # ---------------------------------------------------------------------------------------------- driver
 
-def run(cfg, out_dir, only=None, seeds=4, jobs=4, params=None, variant_seed=0, progress=None) -> dict:
+def run(cfg, out_dir, only=None, seeds=4, jobs=4, params=None, variant_seed=0, progress=None, plan="default") -> dict:
     exe = bench.find_router()
     params = {**DEFAULT_PARAMS, **(params or {})}
     cases = [c for c in cfg["cases"] if not only or c["name"] in only]
@@ -381,7 +481,7 @@ def run(cfg, out_dir, only=None, seeds=4, jobs=4, params=None, variant_seed=0, p
     variants = []
     for c in cases:
         fx = os.path.join(cfg["fixtures"], c["name"])
-        for v in make_variants(c["name"], fx, out_dir, variant_seed):
+        for v in make_variants(c["name"], fx, out_dir, variant_seed, plan):
             v["estimate"] = estimate(v["dir"])
             variants.append(v)
         if progress:
@@ -405,11 +505,11 @@ def run(cfg, out_dir, only=None, seeds=4, jobs=4, params=None, variant_seed=0, p
     rows = []
     for v in variants:
         rs = [r for vid, r in results if vid == v["id"]]
-        rows.append({k: v[k] for k in ("id", "case", "kind", "strength", "moved", "estimate")}
+        rows.append({k: v[k] for k in ("id", "case", "kind", "strength", "moved", "stuck", "estimate")}
                     | {"actual": _actual(rs), "routes": [_route_row(r) for r in rs]})
     meta = {"tool": "free-router bench calib", "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "router": {"version": bench.ROUTER_VERSION, "params": params}, "seeds": seeds,
-            "variant_seed": variant_seed, "plan": PLAN, "est_weights": ROUTE_COST_WEIGHTS,
+            "variant_seed": variant_seed, "plan_name": plan, "plan": PLANS[plan], "est_weights": ROUTE_COST_WEIGHTS,
             "weights": bench.WEIGHTS, "seconds": round(time.time() - t0, 1)}
     return _finish(out_dir, meta, rows, list(by_case))
 
@@ -428,6 +528,7 @@ def _finish(out_dir, meta, rows, names) -> dict:
            "cases": {n: {"correlations": correlations([r for r in rows if r["case"] == n]),
                          "top3": {k: top_k_overlap([r for r in rows if r["case"] == n], k) for k, _ in EST_COLS},
                          "reliability": split_half([r for r in rows if r["case"] == n]),
+                         "unrouted_auc": unrouted_auc([r for r in rows if r["case"] == n]),
                          "resolution": {k: pairwise_resolution([r for r in rows if r["case"] == n], k)
                                         for k in ("est_score", "est_v0")}} for n in names}}
     with open(os.path.join(out_dir, "calib.json"), "w", encoding="utf-8") as f:
@@ -495,6 +596,13 @@ def summary_md(doc: dict) -> str:
             t3 = c["top3"].get(ek) or {}
             L.append(f"| {eh} | " + " | ".join(f"{_f(cc[ak]['spearman'])} ({_f(cc[ak]['kendall'])})" for ak, _ in ACT_COLS)
                      + f" | {t3.get('overlap', '—')}/{t3.get('k', 3)} | {t3.get('pick_routed_rank', '—')}/{t3.get('n', '—')} |")
+        ua = c.get("unrouted_auc") or {}
+        if any(v is not None for v in ua.values()):
+            nf = sum(r["actual"]["unrouted"] > 0 for r in ok)
+            L += ["", f"预测布不通：{nf}/{len(ok)} 个布局平均留下未布通连接。各项估计的 AUC（估计越大越可能布不通；"
+                  "0.5 = 随机，1 = 完全分开）：", "",
+                  "| " + " | ".join(eh for ek, eh in EST_COLS) + " |", "|" + "---|" * len(EST_COLS),
+                  "| " + " | ".join("—" if ua.get(ek) is None else f"{ua[ek]:.2f}" for ek, _ in EST_COLS) + " |"]
         res = c.get("resolution") or {}
         if res.get("est_score"):
             ks = list(res["est_score"])

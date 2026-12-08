@@ -318,6 +318,8 @@ free-router bench sweep --jobs 12 --grid scoring.default_undesired_direction_tra
 # 校准：每块板生成一批布局变体，比较布前估计和 Freerouting 实际结果的排序（结果写 calib.md）
 free-router bench calib --only rc4 h723 --seeds 4 --jobs 10 --out runs/calib-a
 free-router bench calib --rescore runs/calib-a --reestimate   # 改了评分或估计后重算，不重新布线
+# 拥塞变体：把不固定的元件按比例往中心收拢（0.9–0.4），看估计能否提前发现布不通
+free-router bench calib --plan squeeze --only rc4 h723 --seeds 4 --jobs 8 --out runs/calib-squeeze
 # 给单个 SES 打分（与 bench 同一套指标和权重），MCP 多次试布时用它挑最好的一次
 free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/route_s2.log --json
 ```

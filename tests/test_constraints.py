@@ -1,4 +1,6 @@
 """Accepted constraints, tabu history, `rules accept/check`. Run: python -m unittest discover -s tests."""
+import contextlib
+import io
 import json
 import math
 import os
@@ -12,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from free_router import constraints as cons  # noqa: E402
 from free_router import history as hist  # noqa: E402
 from free_router.analyze import Analyzer, analyze  # noqa: E402
+from free_router.cli import main  # noqa: E402
 from free_router.report import summary_md, to_json  # noqa: E402
 from free_router.model import Board, Comp, Pad  # noqa: E402
 from free_router.placement import transformed, with_moves  # noqa: E402
@@ -353,6 +356,106 @@ class History(unittest.TestCase):
         self.assertEqual(rep2["bundle"]["moves"], [])
         self.assertIn("tried before", rep2["bundle"]["skipped"][0]["reason"])
         self.assertIn("TRIED BEFORE: tie", summary_md(rep2))
+
+
+def raw_comp(ref, x, y, pins, w, h):
+    return {"des": ref, "fp": "SOIC", "layer": 1, "rot": 0, "x": x, "y": y,
+            "bbox": {"minX": x - w / 2, "minY": y - h / 2, "maxX": x + w / 2, "maxY": y + h / 2},
+            "pins": [{"n": str(n), "net": net, "x": x + dx, "y": y + dy} for n, net, dx, dy in pins]}
+
+
+class Cli(unittest.TestCase):
+    """analyze -> rules accept -> rules check -> analyze again; history record -> analyze --history."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.d = self.tmp.name
+        os.makedirs(os.path.join(d, "work"))
+        nets = [f"N{i}" for i in range(4)]
+        raw = {"comps": [
+            raw_comp("U1", -400, 0, [(i + 1, n, 0, 150 - i * 100) for i, n in enumerate(nets)]
+                     + [(i + 5, f"X{i}", -40, 150 - i * 100) for i in range(4)], 100, 420),
+            raw_comp("U2", 400, 0, [(i + 1, n, 0, -150 + i * 100) for i, n in enumerate(nets)]
+                     + [(i + 5, f"Y{i}", 40, -150 + i * 100) for i in range(4)], 100, 420)]}
+        with open(os.path.join(d, "work", "board.json"), "w", encoding="utf-8") as f:
+            json.dump(raw, f)
+        self.fp = os.path.join(d, "floorplan.json")
+        self.fp_text = ('{\n  "board_half_x": 1000,\n  "board_half_y": 1000,\n  "fixed": {"U1": {"x": -400, "y": 0}},\n'
+                        '  "net_rules": {"default": {"width": 5, "clearance": 6}},\n  "edge_margin": 40\n}\n')
+        with open(self.fp, "w", encoding="utf-8", newline="") as f:
+            f.write(self.fp_text)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cli(self, *args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                rc = main(list(args))
+            except SystemExit as e:  # argparse errors
+                rc = e.code
+        return rc, buf.getvalue()
+
+    def analyze(self, name, *extra):
+        out = os.path.join(self.d, name)
+        rc, _ = self.cli("analyze", "--work", self.d, "--out", out, "--json", "--no-render", *extra)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out, "report.json"), encoding="utf-8") as f:
+            return out, json.load(f)
+
+    def test_rules_accept_round_trip(self):
+        out, rep = self.analyze("r1")
+        self.assertEqual([(r["id"], r["type"], r["ref"]) for r in rep["rules_proposed"]], [("R1", "orient", "U2")])
+        self.assertEqual(self.cli("rules", "accept", "--report", out, "--ids", "R9", "--floorplan", self.fp)[0], 2)
+        self.assertEqual(self.cli("rules", "accept", "--report", out, "--floorplan", self.fp)[0], 2)
+        rc, txt = self.cli("rules", "accept", "--report", out, "--ids", "R1", "--floorplan", self.fp)
+        self.assertEqual(rc, 0)
+        self.assertIn("added   K1", txt)
+        with open(self.fp + ".bak", encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), self.fp_text)
+        with open(self.fp, encoding="utf-8") as f:
+            text = f.read()
+        spec = json.loads(text)
+        self.assertEqual(list(spec), ["board_half_x", "board_half_y", "fixed", "net_rules", "edge_margin", "constraints"])
+        self.assertEqual(spec["fixed"], {"U1": {"x": -400, "y": 0}})
+        self.assertTrue(text.startswith('{\n  "board_half_x"'))  # same indent
+        c = spec["constraints"][0]
+        self.assertEqual((c["id"], c["type"], c["ref"], c["allowed"], c["source"]["rule"], c["source"]["issue"]),
+                         ("K1", "orient", "U2", [180.0], "R1", "XB1"))
+        # again: a duplicate, nothing written
+        rc, txt = self.cli("rules", "accept", "--report", out, "--type", "orient", "--json", "--floorplan", self.fp)
+        res = json.loads(txt)
+        self.assertEqual((res["added"], res["skipped"][0]["reason"]), ([], "duplicate of K1"))
+        with open(self.fp, encoding="utf-8") as f:
+            self.assertEqual(f.read(), text)
+        # check: violated until U2 is rotated
+        rc, txt = self.cli("rules", "check", "--work", self.d, "--json")
+        res = json.loads(txt)
+        self.assertEqual((res["constraints"], [v["id"] for v in res["violations"]]), (1, ["K1"]))
+        mv = os.path.join(self.d, "moves.json")
+        with open(mv, "w", encoding="utf-8") as f:
+            json.dump(rep["bundle"]["moves"], f)
+        rc, txt = self.cli("rules", "check", "--work", self.d, "--moves", mv, "--json")
+        self.assertEqual((json.loads(txt)["violations"], json.loads(txt)["penalty_mil"]), ([], 0.0))
+        _, rep2 = self.analyze("r2")
+        self.assertEqual(rep2["rules_proposed"], [])
+        self.assertEqual([i["id"] for i in rep2["issues"] if i["kind"] == "constraint"], ["CN1"])
+
+    def test_history_record_then_analyze(self):
+        out, rep = self.analyze("r1")
+        mv = os.path.join(self.d, "bundle.json")
+        with open(mv, "w", encoding="utf-8") as f:
+            json.dump(rep["bundle"], f)  # {"moves": [...], ...} is accepted as well
+        h = os.path.join(self.d, "history.json")
+        rc, txt = self.cli("history", "record", "--history", h, "--moves", mv, "--verdict", "worse", "--source",
+                           "diff", "--delta", "score_route=+2.5", "--delta", "note=vias up", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(txt)["delta"], {"score_route": 2.5, "note": "vias up"})
+        self.assertEqual(self.cli("history", "record", "--history", h, "--moves", mv, "--verdict", "bad")[0], 2)
+        _, rep2 = self.analyze("r2", "--history", h)
+        self.assertEqual([t["action"] for t in rep2["tabu"]], ["dropped"])
+        self.assertEqual(rep2["bundle"]["moves"], [])
 
 
 if __name__ == "__main__":

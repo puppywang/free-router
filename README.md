@@ -20,6 +20,7 @@ free-router diff runs/r1 runs/r2                                   # 两轮对�
 free-router rules accept --report runs/r1 --ids R1 R3 --floorplan <dir>/floorplan.json  # 采纳规则，写成约束
 free-router rules check --work <dir>                               # 列出违反的约束
 free-router analyze --work <dir> --history history.json --out runs/r4  # 跳过试过且无效的移动
+free-router si --work <dir> [--ses work/route.ses]                 # 布线后的信号完整性检查（中文报告）
 python -m unittest discover -s tests                               # 测试
 ```
 
@@ -109,6 +110,7 @@ agent 通常会跨问题挑几条一起落板。`bundle` 替它做了这一步�
 | `diffpair` | 差分对长度差、耦合率、过孔不对称、同一器件上的对脚不相邻、两条腿上的串联电阻没有并排。CAN/LIN/RS-485 用宽松的长度差预算（默认 10 mm），多点总线不检查长度差，端点全是固定器件时只当作布线约束（严重度 × 0.25） | 串联电阻并排、同向、焊盘顺序一致的移动；`diff_pair` |
 | `detour` | 走线长度远大于理想长度；已布线时看实际铜皮（`source: routed`），未布线时看全局布线（`source: global`） | 把器件拉向连接对象 |
 | `plane_net_traces` | 有铺铜平面的网络（GND、电源）被布成长走线，通常是自动布线器不知道这个平面，白白占用布线空间和过孔 | `routing_setup`：在 DSN 声明平面，或排除该网络、焊盘短引线加过孔打到平面；`plane_fanout` |
+| `si_reference` 等 `si_*` | 已布线时的信号完整性检查：参考平面缺失、跨分割、换层缺回流路径、残桩、差分对换层不对称（见「信号完整性检查」） | — |
 | `constraint` | 违反了 `floorplan.json` 里已采纳的约束（见下文），`detail.constraint` 是约束 id，`amount_mil` 是违反量 | 转到允许的角度、贴到指定引脚旁、移出禁布区或通道；已有别的问题在移动该器件时只给 `see_issue` |
 
 ### 建议是怎么验证的
@@ -348,6 +350,60 @@ free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/ro
   - 绕行比 p90；
   - 差分对：长度差、P/N 过孔数、耦合比例。
 - **综合分**：越低越好，权重在 `bench.WEIGHTS`。综合分只用来排序，比较时看逐项变化；`summary.md` 里变差的项加粗。
+- **信号完整性**：`results.json` 每块板的 `metrics.si`，`summary.md` 里单独一张表（见下节）。只报告，不计入综合分。
+
+## 信号完整性检查
+
+`free_router/si.py`。布线之后检查回流路径相关的问题。每条问题带位置（mil）、网络、长度和一句中文说明。
+
+```powershell
+free-router si --work <pcb_work>                              # 用 work/tracks.json（编辑器里的布线）
+free-router si --work <pcb_work> --ses work/route_s2.ses      # 检查一次自动布线结果
+free-router si --case rc4 --ses runs/bench-a/rc4/route.ses --out runs/si-rc4   # 评测集的板子；写 si.json、si.md
+free-router si --work <pcb_work> --json                       # 给 MCP 用的 JSON
+```
+
+`analyze` 在有布线时也会跑这些检查，问题类型是 `si_*`，指标在 `metrics.si`。`--config` 里写 `"si": false` 可以关掉。
+
+**关键网络**：差分对、时钟（名字含 CLK、SCK、XTAL、OSC、HSE、MCO 等，或接晶振的网络）、高速网络（USB 数据线、ETH、SDIO、QSPI 等）。CAN / LIN / RS-485 算慢速差分，权重减半。GND、电源和平面网络不检查。`si_critical` / `si_ignore` 可以按名字（正则）增减。
+
+检查项：
+
+| kind | id | 检查什么 |
+|---|---|---|
+| `si_reference` | SR | 每段走线的参考层是叠层里离它最近的**另一个**有铺铜的层（4 层板：Top→Inner1，Bottom→Inner2）。沿走线中心每 2.5 mil 取一点，看参考层这里有没有铜。分三种：跨平面分割（一边是 A 网络的铺铜，另一边是 B 网络）、横跨缝隙（两边都有铜，走线下面没有，例如平面被其他走线切开、反焊盘连成一片）、超出铺铜范围 |
+| `si_return_path` | RP | 关键网络的过孔两侧参考不同的平面时，回流要跟着换平面。两个平面是同一网络（都是 GND）时，100 mil 内要有该网络的过孔；网络不同（GND 和 +3V3）时，150 mil 内要有跨这两个网络的电容 |
+| `si_stub` | SB | 关键网络上，从主路径（驱动到接收）分出去的支线超过 3 mm：通向第三个焊盘（保护二极管、负载电容、USB-C 的 A/B 脚），或末端悬空。慢速差分放宽到 25 mm |
+| `si_via_stub` | VS | 通孔只用到一部分层，剩下的孔壁是残桩。通孔板上很常见，严重度很低 |
+| `si_diffpair` | SD | 差分对的补充检查：P/N 走在不同层的长度、一条腿换层而另一条腿附近没有过孔、离开焊盘 100 mil 以后仍分开走的长度。长度差、耦合率、过孔数在 `diffpair` 里，不重复报 |
+
+铺铜怎么算：
+
+- 来自 `floorplan.json` 的 `pours`：矩形（`x0/x1/y0/y1`）或多边形（`points`）。有平面但没给形状时按整块板算。
+- 同一层有几个网络的铺铜时，`priority` 大的优先；没写时小块的优先（大平面里挖出的一块别的网络）。不同网络之间留出间距。
+- 其他网络的过孔和通孔在每个平面层上挖出反焊盘；平面层上的其他网络走线和焊盘也挖掉（共用平面层、2 层板的底层 GND）。挖空的间距默认用板子的线距规则，`si_plane_clear_mil` 可改。
+- 走线自己网络的过孔周围的反焊盘不算缺陷。
+- 2 层板：顶层走线参考底层铺铜；底层走线只有本层铺铜，算共面参考，不计入无参考长度。整板没有铺铜时只给一条提示，不逐线报。
+- 栅格 2.5 mil。
+
+阈值（`analysis` 或 `--config`，见 `si.SI_DEFAULTS`）：
+
+- `si_return_via_mil` 100、`si_return_cap_mil` 150：常用的经验值是回流过孔离信号过孔 50–100 mil。电容放宽一些，因为它通常是退耦电容兼任。
+- `si_stub_mm` 3、`si_stub_slow_mm` 25：上升时间 0.5 ns 时，残桩在 5–7 mm 以上才明显；3 mm 偏严，严重度按长度增长。
+- `si_min_gap_mil` 8：比这短的无铜段当作栅格误差。一条走线切开平面，留下约 18 mil 的缝。
+- `si_noref_min_mm` 0.5：普通网络的无参考长度小于这个值不报。关键网络只要跨分割或跨缝隙就报。
+- `si_breakout_mil` 100、`si_diff_layer_mm` 1。
+
+关键网络参考的是电源平面而不是 GND 时，报告里会列出长度（`si_powerref_crit_mm`）。这本身不算问题，但高速网络最好贴着 GND 走。
+
+为什么不进综合分：阈值还没有用实测校准过；跨缝隙和平面层上的信号线（`plane_layer_signal_mm`，已在综合分里）有重复；加进去会让以前的评测结果没法直接比较。所以 bench 只在 `summary.md` 里列一张表，比基线变差的项加粗。
+
+局限：
+
+- 只看走线中心线下面有没有铜，不算回流绕行的实际长度。
+- 平面被切成互不相连的几块时，同一网络的两块之间也算「缝隙」，不判断是不是孤岛。不检查热焊盘和铺铜细颈。
+- 盲孔、埋孔按通孔算。
+- 关键网络只按名字和器件判断，不知道真实速率。USB 全速、CAN 这类慢信号也会报换层缺回流，严重度已降低。
 
 ## 布局优化（optimize / verify）
 

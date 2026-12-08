@@ -23,6 +23,7 @@ from .groute import GlobalRouter
 from .model import Board
 from .placement import find_legal_near, legal, rect_overlap, transformed, with_moves
 from .semantic import crystal_analysis, decap_analysis, decap_target, diffpair_analysis, series_parts
+from .si import SI_DEFAULTS, run_si
 from .whatif import ProxyModel, improves
 
 MIL2MM = 0.0254
@@ -71,6 +72,8 @@ DEFAULTS = {
     "plane_trace_min_mm": 30.0,
     "bundle_max": 8,          # moves in the recommended jointly-legal bundle
     "history_tol_mil": 20.0,  # a suggestion matches a tried move (analyze --history) within this distance
+    "si": True,               # post-route signal-integrity checks (free_router/si.py) when the board is routed
+    **SI_DEFAULTS,            # their thresholds (si_*)
     # "decap_owner": {"C30": "U3"} or {"C30": "U3.5"}  -- which IC (pin) a decoupling cap serves
     # "decap_ignore": ["C26"]                           -- caps that are not decoupling (filters, bulk elsewhere)
 }
@@ -82,6 +85,7 @@ RULE_DRIVEN = ("decap_loop", "crystal", "pin_escape", "diffpair", "constraint")
 # issue kinds this version can report (diff uses it to tell "new problem" from "new check")
 CHECKS = ("unrouted", "dangling_copper", "congestion", "crossing", "pin_escape", "decap_loop", "crystal", "diffpair",
           "detour", "plane_net_traces", "constraint")
+SI_CHECKS = ("si_reference", "si_return_path", "si_stub", "si_via_stub", "si_diffpair")  # only when routed and cfg si
 
 
 def _r(v, n=1):
@@ -469,6 +473,10 @@ class Analyzer:
             self._issues_detour(detours["bad"])
             self._issues_plane_traces()
             self._t("routing", t)
+            if cfg["si"]:
+                t = time.time()
+                metrics["si"] = self._issues_si()
+                self._t("si", t)
         elif self.gr is not None:
             self._issues_detour(self._gr_detours(), source="global")
 
@@ -494,7 +502,8 @@ class Analyzer:
         counters = Counter()
         prefix = {"unrouted": "UR", "dangling_copper": "DC", "congestion": "CG", "crossing": "XB", "pin_escape": "PE",
                   "decap_loop": "DL", "crystal": "XT", "diffpair": "DP", "detour": "DT", "plane_net_traces": "PT",
-                  "constraint": "CN"}
+                  "constraint": "CN", "si_reference": "SR", "si_return_path": "RP", "si_stub": "SB",
+                  "si_via_stub": "VS", "si_diffpair": "SD"}
         for i in self.issues:
             p = prefix.get(i["kind"], "IS")
             counters[p] += 1
@@ -527,7 +536,8 @@ class Analyzer:
                      "inputs": {k: v for k, v in b.source.items() if k != "spec"}, "config": cfg,
                      "board": {"outline": _rect(b.outline), "layers": b.layers, "planes": b.planes,
                                "fixed": sorted(r for r, c in b.comps.items() if c.fixed)},
-                     "timing_s": self.timing, "checks": list(CHECKS),
+                     "timing_s": self.timing,
+                     "checks": list(CHECKS) + (list(SI_CHECKS) if b.routed and cfg["si"] else []),
                      "engine": cfg["engine"], "has_schematic": bool(b.sch),
                      "history": {"path": self.history_path, "entries": len(self.history["entries"])}},
             "metrics": metrics,
@@ -688,6 +698,23 @@ class Analyzer:
         return [{k: v for k, v in m.items() if not k.startswith("_")} for m in flat], bundle
 
     # ------------------------------------------------------------------ routing-based issues
+    def _issues_si(self):
+        """Post-route SI checks (si.py) as issues; returns the SI metrics block."""
+        res = run_si(self.b, self.cfg)
+        if not res.get("enabled"):
+            return None
+        keep = ("kind", "severity", "id", "nets", "region", "class", "critical")
+        for i in res["issues"]:
+            det = {"why": i["why"], "class": i["class"], "critical": i["critical"],
+                   **{k: v for k, v in i.items() if k not in keep and k != "why"}}
+            self.add(i["kind"], i["severity"], nets=i["nets"], region=i.get("region"), blame=[], detail=det,
+                     suggestions=[])
+        m = {k: v for k, v in res["metrics"].items() if k not in ("critical_nets", "issues", "planes")}
+        m["critical_nets"] = len(res["metrics"]["critical_nets"])
+        if res["notes"]:
+            m["notes"] = res["notes"]
+        return m
+
     def _issues_connectivity(self, conn):
         for u in conn["unrouted"]:
             a, c = u["from"].split(".")[0], u["to"].split(".")[0]

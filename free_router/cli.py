@@ -1,4 +1,4 @@
-"""Command line: `free-router analyze ...` / `diff` / `rules accept|check` / `history record` / `bench ...`."""
+"""Command line: `free-router analyze ...` / `diff` / `rules accept|check` / `history record` / `bench ...` / `si`."""
 from __future__ import annotations
 
 import argparse
@@ -371,6 +371,50 @@ def cmd_score(a) -> int:
     return 0
 
 
+def cmd_si(a) -> int:
+    """Post-route signal-integrity checks (si.py) on a routed board: Chinese report or JSON."""
+    from . import si
+    if a.case:
+        from . import bench
+        cfg = bench.load_cases(a.cases)
+        d = os.path.join(cfg["fixtures"], a.case)
+        if not os.path.isdir(d):
+            print(f"error: no fixture {d}", file=sys.stderr)
+            return 2
+        f = {"board": os.path.join(d, "board.json"), "floorplan": os.path.join(d, "floorplan.json"),
+             "dsn": os.path.join(d, "route_raw.dsn"), "sch": os.path.join(d, "sch.json"), "tracks": None}
+        f = {k: (v if v and os.path.isfile(v) else None) for k, v in f.items()}
+    else:
+        f = find_inputs(a.work) if a.work else {"board": None, "tracks": None, "floorplan": None, "dsn": None, "sch": None}
+    for k in ("board", "floorplan", "dsn", "sch"):
+        v = getattr(a, k)
+        if v:
+            f[k] = None if v == "none" else v
+    if a.ses:
+        f["tracks"] = a.ses
+    if not f["board"]:
+        print("error: board.json not found (use --work, --case or --board)", file=sys.stderr)
+        return 2
+    if not f["tracks"]:
+        print("error: no routing: give --ses (a .ses or tracks.json), or a work dir with work/tracks.json", file=sys.stderr)
+        return 2
+    board = load_board(f["board"], f["tracks"], f["floorplan"], f["dsn"], f["sch"])
+    res = si.run_si(board, _read_json(a.config) if a.config else None)
+    md = si.report_md(res, f"信号完整性检查：{os.path.basename(f['tracks'])}", a.top)
+    if a.out:
+        os.makedirs(a.out, exist_ok=True)
+        with open(os.path.join(a.out, "si.json"), "w", encoding="utf-8") as fh:
+            json.dump(res, fh, ensure_ascii=False, indent=1, default=float)
+        with open(os.path.join(a.out, "si.md"), "w", encoding="utf-8") as fh:
+            fh.write(md)
+    if a.json:
+        print(json.dumps({"inputs": f, "metrics": res.get("metrics"), "notes": res["notes"], "issues": res["issues"]},
+                         ensure_ascii=False, default=float))
+    else:
+        print(md)
+    return 0
+
+
 def _layout_source(a):
     """--case (frozen bench fixture) or --work (live pcb-flow dir) -> (cases cfg, input files, router case)."""
     from . import bench, optimize
@@ -508,6 +552,21 @@ def main(argv=None) -> int:
     sc.add_argument("--router-log", help="Freerouting log: unrouted / new clearance violations for the gate")
     sc.add_argument("--json", action="store_true", help="one-line JSON")
     sc.set_defaults(fn=cmd_score)
+
+    p = sub.add_parser("si", help="post-route signal-integrity checks: reference planes, return paths, stubs")
+    p.add_argument("--work", help="pcb-flow work dir (board.json, floorplan.json, tracks.json ...)")
+    p.add_argument("--case", help="bench case name (frozen fixture from --cases); needs --ses")
+    p.add_argument("--cases", default=os.path.join("bench", "cases.local.json"))
+    p.add_argument("--ses", help="routing to check: a Specctra session (.ses) or tracks.json (default: work/tracks.json)")
+    p.add_argument("--board")
+    p.add_argument("--floorplan")
+    p.add_argument("--dsn", help="Specctra DSN for exact pads, or 'none'")
+    p.add_argument("--sch", help="schematic snapshot, or 'none'")
+    p.add_argument("--config", help="JSON with si_* thresholds (see si.SI_DEFAULTS)")
+    p.add_argument("--out", help="also write si.json and si.md here")
+    p.add_argument("--top", type=int, default=30, help="issues listed in the report")
+    p.add_argument("--json", action="store_true", help="print JSON (metrics + issues) instead of the report")
+    p.set_defaults(fn=cmd_si)
 
     bn = sub.add_parser("bench", help="route a fixed set of boards headless and score the results")
     bsub = bn.add_subparsers(dest="bench_cmd", required=True)

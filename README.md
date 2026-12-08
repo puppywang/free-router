@@ -336,10 +336,11 @@ free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/ro
   - `scoring.via_costs`、`scoring.plane_via_costs`、`scoring.start_ripup_costs`；
   - `scoring.default_preferred_direction_trace_cost`、`scoring.default_undesired_direction_trace_cost`。
 - `--planes` 临时覆盖各板的 `dsn_planes`，`--optimize` 打开优化器（很慢）。
+- 所有布线都关掉 Freerouting 的 `automatic_neckdown`（可用 `--set automatic_neckdown=true` 打开）。它会把小引脚附近的线收窄到 3 mil，低于工厂最小线宽，导入编辑器后还会引起 DRC 间距错误。
 
 指标：
 
-- **门槛**：未布通为 0，且没有新增间距违规。未布通取布线器报告和 free-router 连通性分析中较大的一个。
+- **门槛**：未布通为 0，没有新增间距违规，也没有比工厂最小线宽更细的线（floorplan `min_width`，默认 3.5 mil）。未布通取布线器报告和 free-router 连通性分析中较大的一个。
 - **主要指标**：
   - 信号过孔数、平面扇出过孔数、总线长；
   - 平面网络走线长度：电源/地在信号层上的长线，不算扇出短线；

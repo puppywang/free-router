@@ -64,6 +64,9 @@ class Bench(unittest.TestCase):
         self.assertIn("--router.job_timeout=00:02:00", a)
         self.assertIn("--router.optimizer.enabled=false", a)
         self.assertIn("--router.scoring.via_costs=30", a)
+        self.assertIn("--router.automatic_neckdown=false", a)
+        self.assertIn("--router.automatic_neckdown=true",
+                      bench.router_args("fr", "i", "o", 20, 125, params={"automatic_neckdown": "true"}))
         self.assertNotIn("--router.optimizer.enabled=false", bench.router_args("fr", "i", "o", 20, 125, optimize=True))
 
     def test_score_gate(self):
@@ -76,6 +79,16 @@ class Bench(unittest.TestCase):
         bad = bench.score({"incomplete": 2, "violations": 1}, m)
         self.assertFalse(bad["gate"])
         self.assertAlmostEqual(bad["score"] - ok["score"], 2 * 200 + 100)
+        thin = bench.score({"incomplete": 0, "violations": 0}, {**m, "thin_traces": 2})
+        self.assertFalse(thin["gate"])  # neck-downs below the fab minimum fail the gate
+        self.assertEqual(thin["score"], ok["score"])
+
+    def test_fab_min_width(self):
+        with tempfile.TemporaryDirectory() as d:
+            fp = os.path.join(d, "floorplan.json")
+            self.assertEqual(bench.fab_min_width(fp), bench.FAB_MIN_WIDTH)  # missing file -> default
+            _write(fp, json.dumps({"min_width": 4}))
+            self.assertEqual(bench.fab_min_width(fp), 4.0)
 
     def test_run_scores_the_session_and_compare_marks_regressions(self):
         with tempfile.TemporaryDirectory() as d:

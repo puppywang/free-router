@@ -158,6 +158,12 @@ def _kill_tree(proc):
         proc.kill()
 
 
+# Always passed unless a run overrides it. Freerouting's automatic neck-down narrows traces near small pins to
+# 3 mil: below the fab minimum, and widening them back to the net rule on import breaks pad clearance (step 2b DRC).
+# Turning it off cost nothing measurable on rc4 / h723 / case3 (4 seeds each).
+ROUTER_FIXED = {"automatic_neckdown": "false"}
+
+
 def router_args(exe, dsn, ses, passes, timeout_s, optimize=False, params=None) -> list:
     budget = max(10, int(timeout_s) - 5)
     args = [exe, "-de", dsn, "-do", ses, f"--router.autorouter.max_passes={passes}", f"--router.job_timeout={_hms(budget)}"]
@@ -165,7 +171,7 @@ def router_args(exe, dsn, ses, passes, timeout_s, optimize=False, params=None) -
         args.append("--router.optimizer.enabled=false")
     args += ["--router.optimizer.max_threads=16", "--gui.enabled=false",
              "--usage_and_diagnostic_data.disable_analytics=true", "--profile.allow_telemetry=false"]
-    for k, v in sorted((params or {}).items()):
+    for k, v in sorted({**ROUTER_FIXED, **(params or {})}.items()):
         args.append(f"--router.{k}={v}")
     return args
 
@@ -213,6 +219,19 @@ def session_metrics(fixture: str, ses: str, dsn: str) -> dict:
                        sch if os.path.isfile(sch) else None, ses, dsn)
 
 
+FAB_MIN_WIDTH = 3.5  # mil: JLCPCB multilayer minimum trace width (0.09 mm)
+
+
+def fab_min_width(floorplan) -> float:
+    """Smallest trace width the fab makes: floorplan "min_width" (mil), else FAB_MIN_WIDTH."""
+    try:
+        with open(floorplan, encoding="utf-8") as f:
+            v = json.load(f).get("min_width")
+        return float(v) if v else FAB_MIN_WIDTH
+    except (OSError, TypeError, ValueError):
+        return FAB_MIN_WIDTH
+
+
 def metrics_for(board_path, floorplan, sch, ses, dsn) -> dict:
     board = load_board(board_path, ses, floorplan, dsn, sch)
     rep = analyze(board, {"engine": "proxy", "whatif": False, "plane_trace_min_mm": 0.0})
@@ -226,8 +245,12 @@ def metrics_for(board_path, floorplan, sch, ses, dsn) -> dict:
             continue
         pairs.append({"p": d["p"], "n": d["n"], "skew_mm": round(d["skew"] * MIL2MM, 2), "budget_mm": d["max_skew_mm"],
                       "vias_p": d["vias_p"], "vias_n": d["vias_n"], "coupling": round(d["coupling"], 2)})
+    min_w = fab_min_width(floorplan)
+    thin = sorted({round(s.w, 2) for s in board.segs if s.w < min_w - 0.01})
     return {
         "unrouted": r.get("unrouted"), "dangling": r.get("dangling"),
+        # router neck-downs below the fab minimum: not manufacturable, and widening them on import breaks clearance
+        "thin_traces": sum(1 for s in board.segs if s.w < min_w - 0.01), "thin_widths": thin, "min_width": min_w,
         "vias_signal": r.get("vias_signal"), "vias_plane_fanout": r.get("vias_plane_fanout"),
         "vias_stitch": r.get("vias_stitch"), "total_mm": r.get("total_mm"),
         "per_layer_mm": r.get("per_layer_mm"),
@@ -256,7 +279,8 @@ def score(router: dict, m: dict) -> dict:
                     + W["diff_via_mismatch"] * abs(p["vias_p"] - p["vias_n"])
                     + W["diff_uncoupled"] * (1 - p["coupling"]) for p in m.get("diff_pairs", [])),
     }
-    gate = unrouted == 0 and (router.get("violations") or 0) <= 0 and router.get("incomplete") is not None
+    gate = (unrouted == 0 and (router.get("violations") or 0) <= 0 and router.get("incomplete") is not None
+            and not m.get("thin_traces"))
     return {"score": round(sum(parts.values()), 1), "parts": {k: round(v, 1) for k, v in parts.items()}, "gate": gate}
 
 
@@ -401,9 +425,11 @@ def summary_md(doc: dict, baseline: dict | None = None) -> str:
                     s = f"{s} ({dv:+.1f})" if isinstance(dv, float) else f"{s} ({dv:+d})"
                     s = f"**{s}**" if worse else s
             cells.append(s)
-        lines.append(f"| {r['name']} | {'通过' if r['gate'] else '**未通过**'} | " + " | ".join(cells) + " |")
+        thin = (r.get("metrics") or {}).get("thin_traces")
+        g = "通过" if r["gate"] else "**未通过**" + (f"（{thin} 段线细于 {r['metrics']['min_width']} mil）" if thin else "")
+        lines.append(f"| {r['name']} | {g} | " + " | ".join(cells) + " |")
     lines += ["", "说明：综合分权重见 results.json 的 `meta.weights`；未布通取布线器报告和 free-router 连通性分析中较大的一个；"
-              "新增违规已扣除布线前就存在的违规。"]
+              "新增违规已扣除布线前就存在的违规；线宽低于工厂最小线宽（floorplan `min_width`，默认 3.5 mil）也算不通过。"]
     pairs = [(r["name"], p) for r in doc["cases"] if "metrics" in r for p in r["metrics"]["diff_pairs"]]
     if pairs:
         lines += ["", "## 差分对", "", "| 板 | 对 | 长度差 mm（预算） | P/N 过孔 | 耦合比例 |", "|---|---|---|---|---|"]

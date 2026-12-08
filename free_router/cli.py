@@ -1,4 +1,4 @@
-"""Command line: `free-router analyze ...` / `diff` / `rules accept|check` / `history record` / `bench ...`."""
+"""Command line: `free-router analyze ...` / `diff` / `rules accept|check|gen` / `history record` / `bench ...`."""
 from __future__ import annotations
 
 import argparse
@@ -371,21 +371,26 @@ def cmd_score(a) -> int:
     return 0
 
 
+def _case_files(cases_path: str, name: str):
+    """Bench case name -> (cases cfg, frozen fixture files, case)."""
+    from . import bench
+    cfg = bench.load_cases(cases_path)
+    case = next((c for c in cfg["cases"] if c["name"] == name), None)
+    if case is None:
+        raise SystemExit(f"error: case {name} not in {cases_path}")
+    d = os.path.join(cfg["fixtures"], name)
+    files = {"board": os.path.join(d, "board.json"), "floorplan": os.path.join(d, "floorplan.json"),
+             "dsn": os.path.join(d, "route_raw.dsn"), "sch": os.path.join(d, "sch.json")}
+    return cfg, {k: v for k, v in files.items() if os.path.isfile(v)}, case
+
+
 def _layout_source(a):
     """--case (frozen bench fixture) or --work (live pcb-flow dir) -> (cases cfg, input files, router case)."""
-    from . import bench, optimize
+    from . import optimize
     if bool(a.case) == bool(a.work):
         raise SystemExit("error: give exactly one of --case or --work")
     if a.case:
-        cfg = bench.load_cases(a.cases)
-        case = next((c for c in cfg["cases"] if c["name"] == a.case), None)
-        if case is None:
-            raise SystemExit(f"error: case {a.case} not in {a.cases}")
-        d = os.path.join(cfg["fixtures"], a.case)
-        files = {"board": os.path.join(d, "board.json"), "floorplan": os.path.join(d, "floorplan.json"),
-                 "dsn": os.path.join(d, "route_raw.dsn"), "sch": os.path.join(d, "sch.json")}
-        files = {k: v for k, v in files.items() if os.path.isfile(v)}
-        return cfg, files, case
+        return _case_files(a.cases, a.case)
     prep = a.dsn_prep or os.environ.get("EASYEDA_DSN_PREP")
     if not prep:
         raise SystemExit("error: --work needs --dsn-prep (easyeda-all-in-one-mcp/pcb-flow/dsn_prep.py) "
@@ -399,6 +404,67 @@ def _layout_source(a):
     spec = _read_json(files["floorplan"]) if files.get("floorplan") else {}
     case = {"params": {k: str(v) for k, v in (spec.get("router_params") or {}).items()}}
     return {"dsn_prep": os.path.abspath(prep), "_base": os.getcwd()}, files, case
+
+
+def cmd_rules_gen(a) -> int:
+    """Suggest net rules (power widths from current, diff-pair width / gap from impedance); --apply writes them."""
+    from . import autorules
+    if bool(a.case) == bool(a.work):
+        print("error: give exactly one of --case or --work", file=sys.stderr)
+        return 2
+    if a.case:
+        _, files, _ = _case_files(a.cases, a.case)
+    else:
+        files = find_inputs(a.work)
+    if not files.get("board"):
+        print("error: board.json not found", file=sys.stderr)
+        return 2
+    target = a.floorplan or files.get("floorplan")
+    if a.apply and a.case and not a.floorplan:
+        print("error: bench fixtures are frozen; with --case give --floorplan <copy> to write to", file=sys.stderr)
+        return 2
+    if a.apply and not target:
+        print("error: no floorplan.json to write (give --floorplan)", file=sys.stderr)
+        return 2
+    # --floorplan naming a new file starts from the board's own floorplan
+    src = target if target and os.path.isfile(target) else files.get("floorplan")
+    text = None
+    if src:
+        with open(src, encoding="utf-8", newline="") as f:  # keep its line endings
+            text = f.read()
+    spec = json.loads(text) if text else {}
+    if not isinstance(spec, dict):
+        print(f"error: {src} is not a JSON object", file=sys.stderr)
+        return 2
+    board = load_board(files["board"], None, src, files.get("dsn"), files.get("sch"))
+    gen = autorules.generate(board, spec)
+    result = None
+    if a.apply:
+        result = autorules.apply(spec, gen, overwrite=a.overwrite)
+        if result["added"] or result["changed"]:
+            if os.path.isfile(target):
+                shutil.copy2(target, target + ".bak")
+            _write_json_atomic(target, spec, _json_indent(text) if text else 2,
+                               "\r\n" if text and "\r\n" in text else "\n")
+    if a.json:
+        print(json.dumps({"floorplan": target, "rules": gen, "applied": result}, ensure_ascii=False, default=str))
+        return 0
+    print(autorules.report_md(gen, a.case or os.path.basename(os.path.normpath(a.work))))
+    if result is not None:
+        print("## 写入")
+        print()
+        for kind, what, new in result["added"]:
+            print(f"- 新增 {kind} {what}: {json.dumps(new, ensure_ascii=False)}")
+        for kind, what, old, new in result["changed"]:
+            print(f"- 覆盖 {kind} {what}: {json.dumps(old, ensure_ascii=False)} → {json.dumps(new, ensure_ascii=False)}")
+        for kind, what, old, new in result["kept"]:
+            print(f"- 保留手工值 {kind} {what}: {json.dumps(old, ensure_ascii=False)}（建议 {json.dumps(new, ensure_ascii=False)}，"
+                  f"要替换加 --overwrite）")
+        if result["added"] or result["changed"]:
+            print(f"- 已写入 {target}" + (f"（备份 {target}.bak）" if os.path.isfile(target + ".bak") else ""))
+        else:
+            print("- 没有要写的内容")
+    return 0
 
 
 def cmd_optimize(a) -> int:
@@ -480,6 +546,15 @@ def main(argv=None) -> int:
     p.add_argument("--moves", help="JSON list of {ref, x?, y?, rot?} applied first (check a what-if)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_rules_check)
+    p = rsub.add_parser("gen", help="suggest net rules: power widths from estimated current, diff pairs from impedance")
+    p.add_argument("--work", help="pcb-flow work dir (board.json, floorplan.json, route.dsn / route_raw.dsn, sch.json)")
+    p.add_argument("--case", help="bench case name (frozen fixture from --cases)")
+    p.add_argument("--cases", default=os.path.join("bench", "cases.local.json"))
+    p.add_argument("--floorplan", help="floorplan.json to read and (with --apply) write; default the board's own")
+    p.add_argument("--apply", action="store_true", help="write net_rules / diff_pairs into the floorplan (.bak first)")
+    p.add_argument("--overwrite", action="store_true", help="with --apply: also replace existing hand values")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_rules_gen)
 
     hs = sub.add_parser("history", help="tabu memory of tried moves")
     hsub = hs.add_subparsers(dest="history_cmd", required=True)

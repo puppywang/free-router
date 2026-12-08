@@ -16,8 +16,11 @@ Power widths
 Diff pairs
     Edge-coupled microstrip on the outer layer over the adjacent plane. Single-line Z0 and effective permittivity:
     Hammerstad & Jensen (1980) with Wheeler's thickness correction; coupling: Zdiff = 2 Z0 (1 - 0.48 e^(-0.96 s/h))
-    (IPC-2141A, National AN-905). No solder mask (a mask lowers Zdiff by a few ohm). Expected accuracy about
-    +-10 % against a field solver; good enough to pick a width, not to sign off a controlled-impedance order.
+    (IPC-2141A, National AN-905), then calibrated to the JLC impedance calculator (coated microstrip: solder mask,
+    1.6 mil plated copper, trapezoid): Z0 = a HJ(w + dw), coupling A e^(-B s/h) ((w + dw)/h)^C, parameters in
+    data/fab_jlc.json. Against 26 calculator widths (4 stackups, 50 ohm single, 90 / 100 ohm pairs, gap 5-10 mil):
+    rms 2.1 %, worst 5.2 % (7 % on a stackup left out of the fit); the uncalibrated formulas were 18 % rms, 34 %
+    worst, always too wide. Good enough to pick a width; a controlled-impedance order still goes by the calculator.
 
 Clearance
     max(default clearance, IPC-2221 table 6-1 B2 (external, uncoated) for the net's voltage parsed from its name).
@@ -27,6 +30,7 @@ from __future__ import annotations
 import math
 import re
 
+from . import fab
 from .model import Board, Comp, is_gnd
 from .semantic import _is_cap, detect_diff_pairs, gnd_nets, pair_speed, power_nets
 
@@ -34,8 +38,8 @@ MIL_MM = 0.0254
 OZ_MIL = 1.378  # 1 oz/ft^2 copper = 35 um
 RHO_CU = 1.72e-8  # ohm m (20 C)
 
-# JLC capability and preference for the default signal rule
-JLC_MIN_WIDTH, JLC_MIN_CLEAR = 3.5, 3.5
+# fab capability (data/fab_jlc.json, multilayer 1 oz) and preference for the default signal rule
+JLC_MIN_WIDTH, JLC_MIN_CLEAR = fab.min_width(4), fab.min_space(4)
 PREF_WIDTH, PREF_CLEAR = 5.0, 6.0
 
 DEFAULTS = {
@@ -51,20 +55,27 @@ DEFAULTS = {
 }
 
 # ------------------------------------------------------------------------------------------------- stackups
-JLC_4L = {"name": "JLC04161H-7628 (JLC 4 层 1.6 mm 默认)", "layers": 4, "thickness_mm": 1.6, "outer_oz": 1.0,
-          "inner_oz": 0.5, "dielectric_mm": 0.2104, "er": 4.4}
-JLC_2L = {"name": "FR4 2 层 1.6 mm (JLC 默认)", "layers": 2, "thickness_mm": 1.6, "outer_oz": 1.0, "inner_oz": 0.5,
-          "dielectric_mm": 1.53, "er": 4.6}
+JLC_4L = fab.stackup("JLC04161H-7628")
+JLC_2L = fab.stackup("FR4-2L-1.6")
 
 
 def stackup_of(board: Board, spec: dict) -> dict:
-    """floorplan "stackup" over the JLC default for the board's layer count."""
+    """floorplan "stackup" over the fab default for the board's layer count. The floorplan may give a JLC stackup
+    by name ("JLC04161H-3313", or {"name": ..., overrides}) or its own numbers (dielectric_mm, er, outer_oz ...)."""
     n = len(board.layers)
-    base = dict(JLC_2L if n <= 2 else JLC_4L)
     user = spec.get("stackup") or {}
-    out = {**base, **{k: v for k, v in user.items() if v is not None}}
-    out["source"] = "floorplan" if user else ("default" if n in (2, 4) else "default (4 层，未核实)")
-    if n > 4 and not user.get("dielectric_mm"):
+    if isinstance(user, str):
+        user = {"name": user}
+    named = user.get("name") in fab.data()["stackups"]
+    dflt = fab.default_stackup(n)
+    base = fab.stackup(user["name"]) if named else fab.stackup(dflt) if dflt else dict(JLC_4L)
+    out = {**base, **{k: v for k, v in user.items() if v is not None and k != "name"}}
+    if user and not named and user.get("name"):
+        out["name"] = user["name"]
+    own = {k for k in user if k != "name"}
+    out["source"] = ("floorplan" if own else f"floorplan（{base['name']}）") if user else \
+        (f"默认（{base['source']}）" if dflt else "默认（4 层，未核实）")
+    if not dflt and not named and not user.get("dielectric_mm"):
         out["warning"] = f"{n} 层板没有默认叠层，阻抗按 JLC 4 层的 L1-L2 介质估算；请在 floorplan 写 stackup"
     out["layers"] = n
     return out
@@ -127,14 +138,35 @@ def microstrip_z0(w: float, h: float, t: float, er: float):
 
 
 def diff_microstrip_z(w: float, s: float, h: float, t: float, er: float) -> float:
-    """Edge-coupled microstrip differential impedance, IPC-2141A approximation."""
+    """Edge-coupled microstrip differential impedance, IPC-2141A approximation (no solder mask)."""
     z0, _ = microstrip_z0(w, h, t, er)
     return 2 * z0 * (1 - 0.48 * math.exp(-0.96 * s / h))
 
 
-def solve_width(target_zd: float, s: float, h: float, t: float, er: float, lo=1.0, hi=200.0):
-    """Width giving target_zd at gap s (bisection; Zdiff falls as w grows). None if out of [lo, hi]."""
-    f = lambda w: diff_microstrip_z(w, s, h, t, er) - target_zd  # noqa: E731
+def coated_z0(w: float, h: float, t: float, er: float) -> float:
+    """Single microstrip under solder mask, calibrated to the JLC calculator (w = drawn width, mil)."""
+    m = fab.impedance_model()
+    return m["a"] * microstrip_z0(max(w + m["dw"], 0.1), h, t, er)[0]
+
+
+def coated_zdiff(w: float, s: float, h: float, t: float, er: float) -> float:
+    """Edge-coupled microstrip pair under solder mask, calibrated to the JLC calculator."""
+    m = fab.impedance_model()
+    lo, hi = m["wh_range"]  # w/h the fit covered: outside it (2-layer boards) the power term would run away
+    wh = min(max((w + m["dw"]) / h, lo), hi)
+    return 2 * coated_z0(w, h, t, er) * (1 - m["A"] * math.exp(-m["B"] * s / h) * wh ** m["C"])
+
+
+def outer_copper_mil(oz: float) -> float:
+    """Finished outer copper the calculator assumes: 1.6 mil for 1 oz (foil plus plating)."""
+    return fab.calculator()["outer_copper_mil"] * oz
+
+
+def solve_width(target_zd: float, s: float, h: float, t: float, er: float, lo=1.0, hi=200.0, coated: bool = False):
+    """Width giving target_zd at gap s (bisection; Zdiff falls as w grows). None if out of [lo, hi].
+    coated: the JLC-calibrated model (solder mask), else the plain IPC-2141A formula."""
+    z = coated_zdiff if coated else diff_microstrip_z
+    f = lambda w: z(w, s, h, t, er) - target_zd  # noqa: E731
     if f(lo) < 0 or f(hi) > 0:
         return None
     for _ in range(60):
@@ -659,26 +691,28 @@ def pair_type(p: str, n: str):
 
 
 def pair_geometry(zd: float, stack: dict, default_clear: float, min_width: float, max_width: float | None):
-    """Pick (width, gap) for a target Zdiff on the outer layer. Start at gap = default clearance; widen the gap
-    when the width comes out below min_width, tighten it (down to JLC's 3.5 mil) when above max_width."""
+    """Pick (width, gap) for a target Zdiff on the outer layer, with the JLC-calibrated coated-microstrip model.
+    Start at gap = default clearance; widen the gap when the width comes out below min_width, tighten it (down to
+    the fab minimum space) when above max_width."""
     h = stack["dielectric_mm"] / MIL_MM
-    t = stack["outer_oz"] * OZ_MIL
+    t = outer_copper_mil(stack["outer_oz"])
     er = stack["er"]
-    s = max(default_clear, JLC_MIN_CLEAR)
-    w = solve_width(zd, s, h, t, er)
+    min_s = fab.min_space(stack.get("layers", 4), stack["outer_oz"])
+    s = max(default_clear, min_s)
+    w = solve_width(zd, s, h, t, er, coated=True)
     tried = 0
     while w is not None and w < min_width and tried < 200:
         s += 0.5
         tried += 1
-        w = solve_width(zd, s, h, t, er)
-    while w is not None and max_width is not None and w > max_width and s - 0.5 >= JLC_MIN_CLEAR:
+        w = solve_width(zd, s, h, t, er, coated=True)
+    while w is not None and max_width is not None and w > max_width and s - 0.5 >= min_s:
         s -= 0.5
-        w = solve_width(zd, s, h, t, er)
+        w = solve_width(zd, s, h, t, er, coated=True)
     if w is None:
         return None
     w = round(w * 2) / 2
-    return {"width": w, "gap": s, "zdiff": diff_microstrip_z(w, s, h, t, er),
-            "z0": microstrip_z0(w, h, t, er)[0], "h_mil": h, "t_mil": t, "er": er}
+    return {"width": w, "gap": s, "zdiff": coated_zdiff(w, s, h, t, er),
+            "z0": coated_z0(w, h, t, er), "h_mil": h, "t_mil": t, "er": er}
 
 
 # ------------------------------------------------------------------------------------------------- main
@@ -688,8 +722,11 @@ def default_rule(board: Board, spec: dict) -> dict:
         return {"width": float(nr["width"]), "clearance": float(nr["clearance"]), "source": "floorplan net_rules.default"}
     if board.source.get("dsn"):
         w, c = board.rules.width, board.rules.clearance
-        return {"width": max(w, JLC_MIN_WIDTH), "clearance": max(c, JLC_MIN_CLEAR), "source": "DSN 默认规则"}
-    return {"width": PREF_WIDTH, "clearance": PREF_CLEAR, "source": "JLC 能力（≥3.5/3.5，取 5/6）"}
+        n = len(board.layers)
+        return {"width": max(w, fab.min_width(n)), "clearance": max(c, fab.min_space(n)), "source": "DSN 默认规则"}
+    n = len(board.layers)
+    return {"width": max(PREF_WIDTH, fab.min_width(n)), "clearance": max(PREF_CLEAR, fab.min_space(n)),
+            "source": f"JLC 能力（≥{fab.min_width(n):g}/{fab.min_space(n):g}，取 5/6）"}
 
 
 def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None = None) -> dict:
@@ -817,7 +854,7 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
                 notes.append(f"受 {lim[1]} 焊盘限制（最宽 {lim[0]:.1f} mil），线宽取 {math.floor(lim[0] * 2) / 2:g}，"
                              f"阻抗会偏高")
                 w = math.floor(lim[0] * 2) / 2
-                g["zdiff"] = diff_microstrip_z(w, g["gap"], g["h_mil"], g["t_mil"], g["er"])
+                g["zdiff"] = coated_zdiff(w, g["gap"], g["h_mil"], g["t_mil"], g["er"])
                 g["width"] = w
             if key == "usb":
                 notes.append("只跑全速（12 Mbit/s，例如 MCU 内置 PHY）时阻抗不关键，可在 rules_gen.uncontrolled 写 usb，"
@@ -925,8 +962,10 @@ def report_md(gen: dict, title: str = "") -> str:
     d, st = gen["default"], gen["stackup"]
     L = [f"# 自动网络规则{('：' + title) if title else ''}", ""]
     L.append(f"- 默认信号线：{d['width']:g} mil 线宽 / {d['clearance']:g} mil 间距（来自 {d['source']}）")
+    er_pub = f"（板材标称 {st['er_published']:g}）" if st.get("er_published") and st["er_published"] != st["er"] else ""
     L.append(f"- 叠层：{st['name']}，外层 {st['outer_oz']:g} oz，内层 {st['inner_oz']:g} oz，"
-             f"外层到参考面 {st['dielectric_mm']:g} mm，εr {st['er']:g}（{st['source']}）")
+             f"外层到参考面 {st['dielectric_mm']:g} mm，εr {st['er']:g}{er_pub}（{st['source']}）")
+    L.append("- 差分阻抗按带阻焊的微带线算，已对嘉立创阻抗计算器校准（误差约 2–5%）；下单做阻抗控制以计算器为准")
     if st.get("warning"):
         L.append(f"- 注意：{st['warning']}")
     o = gen["options"]
@@ -968,6 +1007,6 @@ def report_md(gen: dict, title: str = "") -> str:
         zc = f"{p['zdiff_calc']:g} Ω" if p.get("zdiff_calc") else "—"
         L.append(f"| {p['p']} / {p['n']} | {p['what']} | {p['impedance_ohm']:g} Ω | {wg} | {zc} | "
                  f"{p['max_skew_mm']:g} mm | {p.get('note') or ''} |")
-    L += ["", "阻抗：外层边耦合微带线，Hammerstad–Jensen 单线公式加 IPC-2141A 耦合近似，未计阻焊（阻焊会让阻抗低几欧），"
-          "误差约 ±10%。下单做阻抗控制时以板厂计算器为准。", ""]
+    L += ["", "阻抗：外层边耦合微带线（带阻焊），Hammerstad–Jensen 单线公式加耦合项，参数对嘉立创阻抗计算器校准过"
+          "（26 组对照，线宽误差均方根 2%，最大 5%）。下单做阻抗控制时以板厂计算器为准。", ""]
     return "\n".join(L)

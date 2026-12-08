@@ -1,0 +1,100 @@
+{
+  "name": "JLCPCB",
+  "checked": "2026-12-09",
+  "sources": {
+    "capabilities": "https://jlcpcb.com/capabilities/pcb-capabilities",
+    "stackups": "https://jlcpcb.com/impedance",
+    "calculator": "https://jlcpcb.com/pcb-impedance-calculator",
+    "calculator_guide": "https://jlcpcb.com/help/article/User-Guide-to-the-JLCPCB-Impedance-Calculator"
+  },
+  "notes": [
+    "Units: mil for trace / space, mm for holes, rings, edges and thicknesses (as JLC states them).",
+    "Capability page: 1-2 layer 1 oz minimum trace / space 0.10 / 0.10 mm (4 / 4 mil); multilayer 0.09 / 0.09 mm (3.5 / 3.5 mil), 3 mil only in BGA fan-outs.",
+    "Via: minimum hole 0.15 mm and diameter 0.25 mm, but the page also asks for a diameter 0.1 mm (0.15 mm preferred) larger than the hole and a PTH annular ring of 0.15-0.20 mm; the preferred values below follow the stricter reading.",
+    "The calculator puts er 4.3 on every outer prepreg (7628 / 3313 / 2116 / 1080 alike), not the per-glass values of the stackup page; impedance here follows the calculator.",
+    "The calculator's guide lists 1.2 mil of solder mask over the substrate; the calculator itself sends 1.0 mil (C1), 0.6 mil over the trace (C2), 1.0 mil between the traces of a pair (C3), mask er 3.8, outer 1 oz copper 1.6 mil, trace top 0.5 mil narrower than its base.",
+    "JLC publishes no 2-layer stackup; the 2-layer entry is a 1.6 mm FR-4 core, impedance on it is a rough figure."
+  ],
+  "capability": {
+    "2": {
+      "1": {"min_width_mil": 4.0, "min_space_mil": 4.0},
+      "2": {"min_width_mil": 6.5, "min_space_mil": 6.5}
+    },
+    "multi": {
+      "1": {"min_width_mil": 3.5, "min_space_mil": 3.5},
+      "2": {"min_width_mil": 6.0, "min_space_mil": 6.0}
+    },
+    "via": {"min_drill_mm": 0.15, "preferred_drill_mm": 0.2, "min_diameter_mm": 0.25, "ring_over_drill_mm": 0.1,
+            "preferred_ring_over_drill_mm": 0.15, "hole_to_hole_mm": 0.2, "hole_to_track_mm": 0.2},
+    "pth": {"annular_ring_2l_mm": 0.18, "annular_ring_multi_mm": 0.15, "recommended_ring_mm": 0.2, "to_track_mm": 0.28,
+            "pad_hole_to_hole_mm": 0.45},
+    "npth": {"min_drill_mm": 0.5, "to_track_mm": 0.2},
+    "pad_to_track_mm": 0.1,
+    "smd_pad_to_pad_mm": 0.15,
+    "copper_to_edge_mm": 0.2,
+    "copper_to_vcut_mm": 0.4,
+    "mask_bridge_mm": {"1oz": 0.10, "1oz_black_white": 0.13, "2oz": 0.20},
+    "mask_to_trace_mm": 0.09,
+    "silk": {"min_line_mm": 0.15, "min_text_height_mm": 1.0, "to_pad_mm": 0.15},
+    "track_width_tolerance_pct": 20,
+    "impedance_tolerance_pct": 10
+  },
+  "stackups": {
+    "JLC04161H-7628": {
+      "layers": 4, "thickness_mm": 1.6, "default": true,
+      "build": [["copper", 0.035], ["7628", 0.2104, 4.4], ["core", 1.065, 4.6], ["7628", 0.2104, 4.4], ["copper", 0.035]]
+    },
+    "JLC04161H-3313": {
+      "layers": 4, "thickness_mm": 1.6,
+      "build": [["copper", 0.035], ["3313", 0.0994, 4.1], ["core", 1.265, 4.6], ["3313", 0.0994, 4.1], ["copper", 0.035]]
+    },
+    "JLC04161H-2116": {
+      "layers": 4, "thickness_mm": 1.6,
+      "build": [["copper", 0.035], ["2116", 0.1164, 4.16], ["core", 1.265, 4.6], ["2116", 0.1164, 4.16], ["copper", 0.035]]
+    },
+    "JLC04161H-1080": {
+      "layers": 4, "thickness_mm": 1.6,
+      "build": [["copper", 0.035], ["1080", 0.0764, 3.91], ["core", 1.265, 4.6], ["1080", 0.0764, 3.91], ["copper", 0.035]]
+    },
+    "JLC04161H-3313A": {
+      "layers": 4, "thickness_mm": 1.6,
+      "build": [["copper", 0.035], ["3313", 0.107, 4.1], ["3313", 0.0994, 4.1], ["core", 1.065, 4.6], ["3313", 0.0994, 4.1],
+                ["3313", 0.107, 4.1], ["copper", 0.035]]
+    },
+    "JLC06161H-default": {
+      "layers": 6, "thickness_mm": 1.6, "default": true,
+      "build": [["copper", 0.035], ["3313", 0.0994, 4.1], ["core", 0.55, 4.6], ["2116", 0.1164, 4.16], ["core", 0.55, 4.6],
+                ["3313", 0.0994, 4.1], ["copper", 0.035]]
+    },
+    "FR4-2L-1.6": {
+      "layers": 2, "thickness_mm": 1.6, "default": true,
+      "build": [["copper", 0.035], ["core", 1.53, 4.6], ["copper", 0.035]]
+    }
+  },
+  "copper": {"outer_oz": 1.0, "inner_oz": 0.5, "inner_0.5oz_mm": 0.0152},
+  "impedance": {
+    "calculator": {"prepreg_er": 4.3, "outer_copper_mil": 1.6, "mask_over_substrate_mil": 1.0, "mask_over_trace_mil": 0.6,
+                   "mask_between_mil": 1.0, "mask_er": 3.8, "top_narrower_mil": 0.5,
+                   "structures": ["W2_CoatedMicrostrip1B", "W2_DiffEdgeCoupledCoatedMicrostrip1B"]},
+    "model": {
+      "form": "Z0 = a * HJ(w + dw, h, t, er); Zdiff = 2 Z0 (1 - A exp(-B s/h) clamp((w + dw)/h, wh_range)^C); HJ = Hammerstad-Jensen microstrip with Wheeler's thickness correction",
+      "a": 1.0187, "A": 0.494, "B": 0.8245, "C": -0.21, "dw": 0.9431, "wh_range": [0.8, 2.0], "h_mil_range": [3.0, 8.3],
+      "fit": "26 calculator widths: rms 2.1 %, max 5.2 %; leave-one-stackup-out rms 2.7 %, max 7.0 % (width)"
+    },
+    "reference": {
+      "note": "JLC calculator, 2026-12-09, 4 layers 1.6 mm, outer 1 oz, L1 over L2: trace width (bottom, mil) for the target",
+      "columns": ["h_mil", "kind", "ohm", "gap_mil", "width_mil"],
+      "rows": [
+        [8.126, "se", 50, null, 13.57], [8.126, "diff", 90, 5, 8.32], [8.126, "diff", 90, 8, 11.44],
+        [8.126, "diff", 90, 10, 12.58], [8.126, "diff", 100, 5, 6.05], [8.126, "diff", 100, 8, 8.89],
+        [8.2835, "se", 50, null, 14.12], [8.2835, "diff", 90, 5, 8.61],
+        [3.9134, "se", 50, null, 5.94], [3.9134, "diff", 90, 5, 4.86], [3.9134, "diff", 90, 8, 6.05],
+        [3.9134, "diff", 90, 10, 6.34], [3.9134, "diff", 100, 5, 3.68], [3.9134, "diff", 100, 8, 4.69],
+        [4.5827, "se", 50, null, 7.14], [4.5827, "diff", 90, 5, 5.63], [4.5827, "diff", 90, 8, 6.90],
+        [4.5827, "diff", 90, 10, 7.47], [4.5827, "diff", 100, 5, 4.19], [4.5827, "diff", 100, 8, 5.48],
+        [3.0079, "se", 50, null, 4.22], [3.0079, "diff", 90, 5, 3.85], [3.0079, "diff", 90, 8, 4.61],
+        [3.0079, "diff", 90, 10, 4.86], [3.0079, "diff", 100, 5, 2.92], [3.0079, "diff", 100, 8, 3.60]
+      ]
+    }
+  }
+}

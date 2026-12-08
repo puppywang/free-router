@@ -26,6 +26,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from . import fab
 from .analyze import analyze
 from .io_easyeda import load_board
 from .semantic import diffpair_analysis
@@ -265,17 +266,19 @@ def session_metrics(fixture: str, ses: str, dsn: str) -> dict:
                        sch if os.path.isfile(sch) else None, ses, dsn)
 
 
-FAB_MIN_WIDTH = 3.5  # mil: JLCPCB multilayer minimum trace width (0.09 mm)
+FAB_MIN_WIDTH = fab.min_width(4)  # mil: JLCPCB multilayer minimum trace width (0.09 mm), data/fab_jlc.json
 
 
-def fab_min_width(floorplan) -> float:
-    """Smallest trace width the fab makes: floorplan "min_width" (mil), else FAB_MIN_WIDTH."""
+def fab_min_width(floorplan, layers: int = 4) -> float:
+    """Smallest trace width the fab makes: floorplan "min_width" (mil), else the fab file's minimum for the layer
+    count (JLC: 4 mil on 1-2 layers, 3.5 mil multilayer)."""
+    dflt = fab.min_width(layers)
     try:
         with open(floorplan, encoding="utf-8") as f:
             v = json.load(f).get("min_width")
-        return float(v) if v else FAB_MIN_WIDTH
+        return float(v) if v else dflt
     except (OSError, TypeError, ValueError):
-        return FAB_MIN_WIDTH
+        return dflt
 
 
 def metrics_for(board_path, floorplan, sch, ses, dsn) -> dict:
@@ -293,7 +296,7 @@ def metrics_for(board_path, floorplan, sch, ses, dsn) -> dict:
         pairs.append({"p": d["p"], "n": d["n"], "skew_mm": round(d["skew"] * MIL2MM, 2), "budget_mm": d["max_skew_mm"],
                       "vias_p": d["vias_p"], "vias_n": d["vias_n"], "coupling": round(d["coupling"], 2),
                       "speed": d.get("speed", "hs")})
-    min_w = fab_min_width(floorplan)
+    min_w = fab_min_width(floorplan, len(board.layers))
     thin = sorted({round(s.w, 2) for s in board.segs if s.w < min_w - 0.01})
     return {
         "unrouted": r.get("unrouted"), "dangling": r.get("dangling"),
@@ -494,7 +497,7 @@ def summary_md(doc: dict, baseline: dict | None = None) -> str:
         g = "通过" if r["gate"] else "**未通过**" + (f"（{thin} 段线细于 {r['metrics']['min_width']} mil）" if thin else "")
         lines.append(f"| {r['name']} | {g} | " + " | ".join(cells) + " |")
     lines += ["", "说明：综合分权重见 results.json 的 `meta.weights`；未布通取布线器报告和 free-router 连通性分析中较大的一个；"
-              "新增违规已扣除布线前就存在的违规；线宽低于工厂最小线宽（floorplan `min_width`，默认 3.5 mil）也算不通过。"]
+              "新增违规已扣除布线前就存在的违规；线宽低于工厂最小线宽（floorplan `min_width`，没写时多层板 3.5 mil、1–2 层板 4 mil）也算不通过。"]
     pairs = [(r["name"], p) for r in doc["cases"] if "metrics" in r for p in r["metrics"]["diff_pairs"]]
     if pairs:
         spd = {"hs": "高速", "fs": "USB 全速", "slow": "慢速总线"}

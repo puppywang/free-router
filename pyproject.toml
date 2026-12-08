@@ -21,3 +21,4 @@ packages = ["free_router", "free_router.native"]
 
 [tool.setuptools.package-data]
 "free_router.native" = ["frcore.c"]
+"free_router" = ["data/*.json"]

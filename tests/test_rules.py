@@ -152,7 +152,7 @@ class Generate(unittest.TestCase):
         rows = {r["net"]: r for r in g["rows"]}
         self.assertEqual(rows["+3V3"]["class"], "plane")
         self.assertIn("扇出", rows["+3V3"]["reason"][0])
-        self.assertEqual(g["default"]["source"], "JLC 能力（≥3.5/3.5，取 5/6）")
+        self.assertEqual(g["default"]["source"], "JLC 能力（≥4/4，取 5/6）")  # 2-layer board: JLC 4 / 4 mil
 
     def test_diff_pairs(self):
         u = comp("U1", 0, 0, [(1, "USB_DP", 0, 0), (2, "USB_DM", 20, 0), (3, "CAN_H", 200, 0), (4, "CAN_L", 220, 0),

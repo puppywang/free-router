@@ -505,7 +505,7 @@ MCP 没有复制工程的工具，编辑器 API 的 `dmt_Project.copyProject` �
 
 - **电源线宽**：按电源上挂的器件估电流（查表、V/R、经稳压器和二极管往上游累加、稳压器额定电流封顶），再按 IPC-2221（外层 1 oz，温升 10°C）算线宽。不超过网络上最窄焊盘能引出的宽度。
 - **差分对**：按类型定目标阻抗（USB 90 Ω，以太网 / LVDS 100 Ω，CAN / RS-485 不控），用外层微带线公式算线宽和间隙。
-- **进 DSN**：MCP 的 `dsn_prep.py` 读 `diff_pairs` 的 `width_mil` / `gap_mil`，间隙写成 `class_class` 间距规则。
+- **进 DSN**：MCP 的 `dsn_prep.py` 读 `diff_pairs` 的 `width_mil` / `gap_mil`，间隙写成 `class_class` 间距规则。后来又把每对写成 `(pair …)`（带 `gap`、`max_skew`），原版跳过，我们的 Freerouting 分支据此按对拉近、绕线；`rules gen` 只给高速对写 `max_skew_mm`。
 - 没有 `diff_pairs` 时，`dsn_prep.py` 的输出和以前逐字节相同（三块板都核对过）。
 
 ### 和手工规则比

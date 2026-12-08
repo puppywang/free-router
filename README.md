@@ -217,9 +217,10 @@ free-router rules gen --case rc4 --floorplan runs/x/floorplan.json --apply  # �
 **写入（`--apply`）**
 
 - `net_rules`：只给没有条目的网络加；和默认值一样的不写。已有手工值时只在报告里列出建议，加 `--overwrite` 才替换。
-- `diff_pairs`：加 `impedance_ohm`、`max_skew_mm`，受控阻抗的对再加 `width_mil`、`gap_mil`；慢速总线加 `impedance_controlled: false`。已有条目只补缺的字段。
+- `diff_pairs`：加 `impedance_ohm`；高速对加 `max_skew_mm`（全速 USB、慢速总线不加，分析时按默认 10 mm 预算）；受控阻抗的对再加 `width_mil`、`gap_mil`；不做阻抗控制的加 `impedance_controlled: false`。已有条目只补缺的字段。
 - 文件的键顺序、缩进、换行符不变，先写 `.bak`。评测集（`--case`）的板子是冻结的，必须用 `--floorplan` 指定副本。
 - MCP 的 `dsn_prep.py` 读这些字段：差分对两条网络用 `width_mil`（`net_rules` 里单独写的优先）；`gap_mil` 和普通间距不同时，写成 Freerouting 认识的 `(class_class (classes P N) (rule (clearance gap (type wire_wire))))`。Freerouting 2.6 不会把差分对并排布，这条规则只保证 P、N 之间不小于这个间距。
+- `dsn_prep.py` 还把每对写成 `(pair <名> (nets "P" "N") (gap <gap_mil>) (max_skew <mil>))`。原版 Freerouting 跳过这一段；我们自己的 Freerouting 分支读它：有 `gap` 的对布完拉近，有 `max_skew` 的对布完绕线到这个长度差以内。
 
 分析器怎么用约束：
 

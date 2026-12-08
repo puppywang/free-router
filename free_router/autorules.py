@@ -871,7 +871,11 @@ def apply(spec: dict, gen: dict, overwrite: bool = False) -> dict:
     for p in gen["pairs"]:
         if p.get("impedance_ohm") is None:
             continue
-        new = {"p": p["p"], "n": p["n"], "impedance_ohm": p["impedance_ohm"], "max_skew_mm": p["max_skew_mm"]}
+        new = {"p": p["p"], "n": p["n"], "impedance_ohm": p["impedance_ohm"]}
+        # Only high-speed pairs get a skew budget in the floorplan: dsn_prep declares it in the DSN, where our
+        # Freerouting fork length-matches the pair to it. Full-speed / slow pairs keep the analysis default.
+        if p.get("speed") == "hs":
+            new["max_skew_mm"] = p["max_skew_mm"]
         if p["controlled"] and p.get("gap") is not None:
             new.update({"width_mil": p["width"], "gap_mil": p["gap"]})
         else:

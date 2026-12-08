@@ -180,6 +180,26 @@ class Generate(unittest.TestCase):
         usb = {p["p"]: p for p in ar.generate(b, {"net_rules": {"default": {"width": 5, "clearance": 6}}})["pairs"]}["USB_DP"]
         self.assertEqual((usb["speed"], usb["controlled"], usb["width"], usb["max_skew_mm"]), ("fs", False, 5, 10.0))
 
+    def test_apply_skew_budget_only_for_high_speed_pairs(self):
+        # dsn_prep declares a pair's max_skew_mm in the DSN, where our Freerouting fork length-matches to it:
+        # full-speed USB and slow buses keep the analysis default instead.
+        def pairs_written(mcu):
+            u = comp("U1", 0, 0, [(1, "USB_DP", 0, 0), (2, "USB_DM", 20, 0), (3, "CAN_H", 200, 0),
+                                  (4, "CAN_L", 220, 0), (5, "GND", 400, 0)], mcu, pad=(11, 50))
+            j = comp("J1", 1000, 0, [(1, "USB_DP", 0, 0), (2, "USB_DM", 40, 0), (3, "CAN_H", 200, 0),
+                                     (4, "CAN_L", 240, 0), (5, "GND", 400, 0)], "CONN", "CONN")
+            b = board([u, j], layers=("Top", "Inner1", "Inner2", "Bottom"), planes={"GND": ["Inner1"]})
+            spec = {"net_rules": {"default": {"width": 5, "clearance": 6}}}
+            ar.apply(spec, ar.generate(b, spec))
+            return {d["p"]: d for d in spec["diff_pairs"]}
+        hs = pairs_written("STM32F723")  # internal USB HS PHY
+        self.assertEqual(hs["USB_DP"]["max_skew_mm"], 1.0)
+        self.assertIn("gap_mil", hs["USB_DP"])
+        self.assertNotIn("max_skew_mm", hs["CAN_H"])
+        fs = pairs_written("STM32F407")  # full speed only
+        self.assertNotIn("max_skew_mm", fs["USB_DP"])
+        self.assertNotIn("gap_mil", fs["USB_DP"])
+
     def test_apply_never_overwrites_silently(self):
         b = supply_board()
         b.comps["U3"].pads[0].net = "USB_DP"

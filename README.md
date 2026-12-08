@@ -17,6 +17,9 @@ free-router analyze --work <dir> --preroute --out runs/r0        # 只看布局�
 free-router analyze --work <dir> --moves moves.json --out runs/r2 # 先离线应用 agent 的移动再分析
 free-router analyze --work <dir> --engine proxy --out runs/r3     # 不跑全局布线，只用 RUDY / 飞线代理（P1 行为）
 free-router diff runs/r1 runs/r2                                   # 两轮对比：指标变化、已解决、新增、加重
+free-router rules accept --report runs/r1 --ids R1 R3 --floorplan <dir>/floorplan.json  # 采纳规则，写成约束
+free-router rules check --work <dir>                               # 列出违反的约束
+free-router analyze --work <dir> --history history.json --out runs/r4  # 跳过试过且无效的移动
 python -m unittest discover -s tests                               # 测试
 ```
 
@@ -25,7 +28,7 @@ python -m unittest discover -s tests                               # 测试
 | 文件 | 必需 | 用途 |
 |---|---|---|
 | `work/board.json` | 是 | 器件、焊盘、网络（`pcb_flow_read_board` 产出） |
-| `floorplan.json` | 建议 | 板框、固定器件、网络规则、铺铜平面（GND/电源平面），可选 `analysis` 阈值、`diff_pairs` |
+| `floorplan.json` | 建议 | 板框、固定器件、网络规则、铺铜平面（GND/电源平面），可选 `analysis` 阈值、`diff_pairs`、`constraints`（已采纳的约束） |
 | `work/tracks.json` | 否 | 已布线的走线和过孔；没有则只做布局分析 |
 | `work/route.dsn` | 否 | Specctra 导出，提供精确焊盘尺寸和通孔/贴片层信息 |
 | `work/sch.json`（或 `sch_geometry.json`） | 建议 | 原理图器件快照：位号、值、位置、引脚位置。提供器件值（区分 2.2uF / 100nF、识别大容量电容），并按「原理图里画在哪个 IC 旁边」判断退耦电容属于谁。MCP 的 `pcb_flow_analyze` 会尽量自动导出 |
@@ -66,7 +69,12 @@ python -m unittest discover -s tests                               # 测试
                               "gr_overflow", "gr_vias", "gr_wire_mm", "gr_failed"},       // 增量全局布线；负数 = 变好
                      "legal": true, "blocked_by"?, "verified_by": "proxy|global_route", "why", ...}]
   }],
-  "rules_proposed": [{"type": "near|orient|keepout|reserve_channel|diff_pair|plane_fanout", ..., "why", "issue": "DL1"}],
+  "rules_proposed": [{"id": "R1", "type": "near|orient|keepout|reserve_channel|diff_pair|plane_fanout", ..., "why",
+                      "issue": "DL1"}],                                   // id 每轮重新编号，供 rules accept 选择
+  "rules_already_accepted": [{"type", "issue", "constraint": "K3"}],     // 已是约束，不再重复提出
+  "constraints": {"accepted", "placement", "routing_rules", "violations", "penalty_mil", "warnings"},
+  "rejected_by_constraint": [{"issue", "ref", "to", "why", "in_bundle"?, "violates": [{"constraint", "type", "before_mil", "after_mil"}]}],
+  "tabu": [{"issue", "ref", "to", "action": "dropped|demoted", "verdict", "source", "time", "delta"}],
   "suggested_moves": [{"issue", "ref", "value", "from": {"x","y","rot"}, "to": {...}, "delta_mm", "legal", "gain",
                        "group"?, "conflicts_with"?: ["PE1"], "depends_on"?: "U4"}],   // 所有移动建议的扁平视图
   "bundle": {"moves": [{"ref","x","y","rot"}], "detail": [...], "skipped": [{"issue","ref","reason"}],
@@ -101,6 +109,7 @@ agent 通常会跨问题挑几条一起落板。`bundle` 替它做了这一步�
 | `diffpair` | 差分对长度差、耦合率、过孔不对称、同一器件上的对脚不相邻、两条腿上的串联电阻没有并排。CAN/LIN/RS-485 用宽松的长度差预算（默认 10 mm），多点总线不检查长度差，端点全是固定器件时只当作布线约束（严重度 × 0.25） | 串联电阻并排、同向、焊盘顺序一致的移动；`diff_pair` |
 | `detour` | 走线长度远大于理想长度；已布线时看实际铜皮（`source: routed`），未布线时看全局布线（`source: global`） | 把器件拉向连接对象 |
 | `plane_net_traces` | 有铺铜平面的网络（GND、电源）被布成长走线，通常是自动布线器不知道这个平面，白白占用布线空间和过孔 | `routing_setup`：在 DSN 声明平面，或排除该网络、焊盘短引线加过孔打到平面；`plane_fanout` |
+| `constraint` | 违反了 `floorplan.json` 里已采纳的约束（见下文），`detail.constraint` 是约束 id，`amount_mil` 是违反量 | 转到允许的角度、贴到指定引脚旁、移出禁布区或通道；已有别的问题在移动该器件时只给 `see_issue` |
 
 ### 建议是怎么验证的
 
@@ -113,10 +122,86 @@ agent 通常会跨问题挑几条一起落板。`bundle` 替它做了这一步�
 
 ## 迭代用法（agent 视角）
 
-1. 读 `summary.md`，挑选采纳的建议和规则，写成 `moves.json` 或修改 `floorplan.json`。
+1. 读 `summary.md`，挑选采纳的建议和规则：移动写成 `moves.json`，规则用 `free-router rules accept` 写进 `floorplan.json`。
 2. 运行 `free-router analyze --moves moves.json`，离线验证，几秒内出结果。
-3. 运行 `free-router diff`，查看指标与问题的增减，决定保留还是回退。
+3. 运行 `free-router diff`，查看指标与问题的增减，决定保留还是回退；结论用 `free-router history record` 记下来。
 4. 满意后通过 EDA（例如 MCP 的 `pcb_flow_apply_placement` / `pcb_modify_component`）写回，再跑一次真实布线和分析。
+5. 之后每轮都带上 `--history`，分析器不再推荐试过且无效的移动。
+
+## 约束（constraints）
+
+分析器提出的规则（`rules_proposed`）默认只是建议。采纳后写进 `floorplan.json` 的 `constraints`，之后每轮都会检查。
+
+```powershell
+free-router rules accept --report runs/r1 --ids R1 R3 --floorplan <dir>/floorplan.json   # 按 id 选
+free-router rules accept --report runs/r1 --type near orient --floorplan <dir>/floorplan.json  # 按类型选
+free-router rules check --work <dir> [--moves moves.json] [--json]                       # 列出违反项和罚分
+```
+
+- `rules accept` 先写 `floorplan.json.bak`，再追加到 `constraints` 末尾；其他内容、键顺序、缩进和换行符不变。
+- 字段与 `rules_proposed` 相同，可以原样复制，也可以手写。另加 `id`（`K1`…）和 `source`（来自哪条规则、哪个问题）。
+- 已有同类约束的规则会跳过并提示「duplicate of K3」。判重：`near` 看 ref + pin，`orient` 看 ref，`keepout` 看 `except_nets_of`，`reserve_channel` 看区域重叠超过一半，`diff_pair` 看两条网络，`plane_fanout` 看网络。
+- 可选字段 `weight`（罚分倍数，默认 1）。不认识的类型保留但忽略，格式不对的条目丢弃，都会在报告的 `constraints.warnings` 里说明。
+
+| 类型 | 字段 | 违反条件与违反量（mil） |
+|---|---|---|
+| `near` | `ref`、`pin`（`"U1.48"` 或 `"Y1.*"`）、`max_mil` | 焊盘距离超过 `max_mil` 的部分。量法与分析器一致：只比较同网络的焊盘对（退耦电容的电源脚 → IC 引脚，晶振脚 → 时钟脚，负载电容 → 晶振脚），不比较 GND 对 |
+| `orient` | `ref`、`allowed: [角度]` | 角度不在 `allowed` 内（容差 0.5°）。违反量是最外侧焊盘偏离最近允许角度时位置的距离 |
+| `keepout` | `rect`，可选 `except_nets_of`（`"U1:W"`）、`anchor` | 可移动器件的本体压进 `rect`，量是各器件的压入深度之和。与 U1 西侧引脚有共同（非 GND）网络的器件、另一面的器件不算。带 `anchor`（提出时 U1 的位姿）时，U1 移动后禁布区跟着平移、旋转 |
+| `reserve_channel` | `region`、`min_width_mil`、`nets` | 通道条带：`region` 不足 `min_width_mil` 的边先放宽，短边再收窄到 `min_width_mil`，即沿长边走向、宽 `min_width_mil` 的走廊。量是压进条带的可移动器件的压入深度之和 |
+| `diff_pair`、`plane_fanout` | 同提出时 | 布线规则，不算布局违反；报告的 `constraints.routing_rules` 原样列出，留给布线设置使用 |
+
+固定器件不算违反者（谁也挪不动它），只在 `fixed_inside` 里列出。
+
+分析器怎么用约束：
+
+1. 每条违反项变成一个 `constraint` 问题（`CN1`…），附修正建议。
+2. 已采纳的规则不再出现在 `rules_proposed`，改列在 `rules_already_accepted`。
+3. 移动建议如果会**新违反**某条约束，或让一条已违反的约束更糟、而且被移动的正是这条约束约束的器件（`near`/`orient` 的 ref、压进禁布区的器件），就丢掉，列在 `rejected_by_constraint`。只移动另一端不算：例如旋转 U4 让它本来就很远的退耦电容更远一点，不拒绝，因为该动的是电容。晶振和负载电容整组判断。
+4. 推荐组合每加入一组移动，也按同样规则对整组复核。
+
+### 给布局优化器的罚分
+
+```python
+from free_router import constraints as cons
+idx = cons.index(board, cons.load(board))      # 每次运行建一次索引（RC4 约 36 条约束、574 项，4 ms）
+cons.penalty(board, idx)                       # 总罚分，mil，全部满足时为 0（RC4 约 0.5 ms）
+cons.penalty(new_board, idx, refs=["C12"])     # 只算依赖这些器件的项
+```
+
+罚分是各项违反量 × `weight` 之和，单位 mil。`near`/`orient` 每条约束一项，`keepout`/`reserve_channel` 每个（约束，可移动器件）一项。哪些项依赖哪个器件在建索引时就确定，与器件位置无关，所以增量计算是精确的：
+
+```python
+# new_board 与 board 只差 refs 的位姿（placement.with_moves / transformed）
+full_new = full_old - cons.penalty(board, idx, refs) + cons.penalty(new_board, idx, refs)
+# 等价写法：full_old + idx.delta(board, new_board, refs)
+```
+
+RC4 上移动一个器件的增量（新旧两次调用）约 20 µs。器件的面（Top/Bottom）、网络和固定标志在建索引时读取，之后不能变。
+
+## 尝试历史（history）
+
+记录试过的移动和结论，避免下一轮再推荐同一个无效移动（tabu）。
+
+```powershell
+free-router history record --history <dir>/history.json --moves moves.json --verdict worse --source diff --delta score_route=+3.1
+free-router analyze --work <dir> --history <dir>/history.json --out runs/r5
+```
+
+文件格式：
+
+```jsonc
+{"version": 1, "entries": [{"moves": [{"ref", "x", "y", "rot"}], "verdict": "better|worse|tie",
+                            "delta": {"score_route": 3.1}, "source": "verify|diff|manual", "time": "2026-12-08T10:00:00"}]}
+```
+
+- `--moves` 可以是移动列表，也可以直接给 `bundle`（`{"moves": [...]}`）。写文件是原子的。
+- 匹配：位号相同、目标位置相差不超过 `history_tol_mil`（默认 20 mil）、角度相同（记录里没有角度则不比较）。多条记录都匹配时以最新的为准。
+- 一条记录里有多个移动时，结论算到其中每一个移动上。想要更细，就逐个移动验证、逐条记录。
+- 匹配到 `worse` 或 `tie` 时：
+  - 按收益挑出的建议（拥塞、交叉、绕行）直接丢掉；
+  - 按规则给出的建议（退耦、晶振、扇出带、差分对布局、约束修正）保留但降级：排到最后，标 `tabu`，不进推荐组合。
+- 两种都列在报告的 `tabu` 里，`summary.md` 里标 `TRIED BEFORE`。
 
 ## 在 MCP 中使用（easyeda-all-in-one-mcp）
 
@@ -150,6 +235,7 @@ MCP 提供两个工具，会自动找到已用 `pip install -e .` 安装的 free
 - `decap_owner`：`{"C30": "U3"}` 或 `{"C30": "U3.5"}`，手工指定退耦电容属于哪个 IC（或哪个脚），优先于原理图
 - `decap_ignore`：`["C26"]`，不是退耦用途的电容（滤波、别处的储能）
 - `bundle_max`：推荐组合最多几条移动，默认 8
+- `history_tol_mil`：建议与历史记录里的移动按多远算同一个，默认 20（mil）
 - `engine`：`global`（默认）或 `proxy`
 - `gr_util_thr`：全局布线利用率热点阈值，默认 0.9
 - `gr_via_cost` / `gr_wrong_way`：过孔代价（以格长计，默认 4）和逆首选方向走线的代价倍数（默认 2.5）

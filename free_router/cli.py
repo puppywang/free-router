@@ -1,10 +1,12 @@
-"""Command line: `free-router analyze ...` / `free-router diff ...` / `free-router bench ...`."""
+"""Command line: `free-router analyze ...` / `diff` / `rules accept|check` / `history record` / `bench ...`."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 import time
 
 from .analyze import analyze
@@ -35,6 +37,8 @@ def cmd_analyze(a) -> int:
         cfg["whatif"] = False
     if a.engine:
         cfg["engine"] = a.engine
+    if a.history:
+        cfg["history"] = a.history
     board = load_board(f["board"], f["tracks"], f["floorplan"], f["dsn"], f["sch"])
     if a.moves:
         mv = _read_json(a.moves)
@@ -62,7 +66,9 @@ def cmd_analyze(a) -> int:
              "semantic": m["semantic"],
              "top": [f"{i['id']} {i['kind']} {i['severity']}" for i in rep["issues"][:a.top]],
              "bundle": {k: rep["bundle"].get(k) for k in ("moves", "gain", "legal")},
-             "suggested_moves": len(rep["suggested_moves"]), "schematic": bool(board.sch)}
+             "suggested_moves": len(rep["suggested_moves"]), "schematic": bool(board.sch),
+             "constraints": {k: rep["constraints"].get(k) for k in ("accepted", "violations", "penalty_mil")},
+             "rejected_by_constraint": len(rep["rejected_by_constraint"]), "tabu": len(rep["tabu"])}
     if a.json:
         print(json.dumps(brief, ensure_ascii=False, default=str))
     else:
@@ -80,6 +86,182 @@ def cmd_diff(a) -> int:
         print(json.dumps(dd, ensure_ascii=False))
     else:
         print(diff_md(dd))
+    return 0
+
+
+def _json_indent(text: str):
+    """Indent of a JSON file's first nested line (None for a one-line file), to rewrite it in the same style."""
+    for line in text.splitlines()[1:]:
+        if line.strip():
+            n = len(line) - len(line.lstrip(" "))
+            return n or None
+    return None
+
+
+def _write_json_atomic(path: str, obj, indent, newline: str = "\n") -> None:
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".fr-", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+            json.dump(obj, f, ensure_ascii=False, indent=indent)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def _rule_brief(r: dict) -> str:
+    t = r.get("type")
+    if t == "near":
+        return f"near {r.get('ref')}→{r.get('pin')} ≤{r.get('max_mil')} mil"
+    if t == "orient":
+        return f"orient {r.get('ref')} {r.get('allowed')}"
+    if t == "keepout":
+        return f"keepout {r.get('except_nets_of') or ''} {r.get('rect')}".replace("  ", " ")
+    if t == "reserve_channel":
+        return f"reserve_channel {r.get('region')} ≥{r.get('min_width_mil')} mil"
+    if t == "diff_pair":
+        return f"diff_pair {r.get('p')}/{r.get('n')}"
+    if t == "plane_fanout":
+        return f"plane_fanout {r.get('net')}"
+    return str(t)
+
+
+def cmd_rules_accept(a) -> int:
+    """Copy selected proposed rules of a report into floorplan.json "constraints" (with a .bak of the old file)."""
+    from . import constraints as cons
+    if not a.ids and not a.type:
+        print("error: choose rules with --ids and/or --type", file=sys.stderr)
+        return 2
+    rp = os.path.join(a.report, "report.json") if os.path.isdir(a.report) else a.report
+    report = _read_json(rp)
+    rules = report.get("rules_proposed", [])
+    if a.ids:
+        known = {r.get("id") for r in rules}
+        unknown = [i for i in a.ids if i not in known]
+        if unknown:
+            print(f"error: no proposed rule {', '.join(unknown)} in {rp} (ids: {', '.join(sorted(known - {None})) or '-'})",
+                  file=sys.stderr)
+            return 2
+    sel = [r for r in rules if (not a.ids or r.get("id") in a.ids) and (not a.type or r.get("type") in a.type)]
+    with open(a.floorplan, encoding="utf-8", newline="") as f:  # keep its line endings
+        text = f.read()
+    spec = json.loads(text)
+    if not isinstance(spec, dict):
+        print(f"error: {a.floorplan} is not a JSON object", file=sys.stderr)
+        return 2
+    existing = spec.get("constraints") or []
+    have = cons.load(existing)
+    used = {c.get("id") for c in existing if isinstance(c, dict)}
+    added, skipped = [], []
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    for r in sel:
+        new = {k: v for k, v in r.items() if k not in ("id", "issue")}
+        dup = cons.duplicate_of(new, have)
+        if dup is not None:
+            skipped.append({"rule": r.get("id"), "what": _rule_brief(r), "reason": f"duplicate of {dup['id']}"})
+            continue
+        warn = []
+        if not cons.load([new], warn) or warn:
+            skipped.append({"rule": r.get("id"), "what": _rule_brief(r), "reason": "; ".join(warn) or "invalid"})
+            continue
+        n = 1
+        while f"K{n}" in used:
+            n += 1
+        cid = f"K{n}"
+        used.add(cid)
+        entry = {"id": cid, **new, "source": {"rule": r.get("id"), "issue": r.get("issue"),
+                                              "report_created": report.get("meta", {}).get("created"),
+                                              "accepted": stamp}}
+        existing.append(entry)
+        have += cons.load([entry])
+        added.append({"id": cid, "rule": r.get("id"), "what": _rule_brief(r)})
+    backup = None
+    if added and not a.dry_run:
+        backup = a.floorplan + ".bak"
+        shutil.copy2(a.floorplan, backup)
+        spec["constraints"] = existing  # appended at the end if new; other keys keep their order
+        _write_json_atomic(a.floorplan, spec, _json_indent(text), "\r\n" if "\r\n" in text else "\n")
+    if a.json:
+        print(json.dumps({"floorplan": a.floorplan, "backup": backup, "dry_run": a.dry_run, "selected": len(sel),
+                          "added": added, "skipped": skipped}, ensure_ascii=False))
+    else:
+        print(f"{len(sel)} rule(s) selected from {rp}")
+        for x in added:
+            print(f"  added   {x['id']} ← {x['rule']}: {x['what']}")
+        for x in skipped:
+            print(f"  skipped {x['rule']}: {x['what']} ({x['reason']})")
+        if added:
+            print(f"{'would write' if a.dry_run else 'written'} {a.floorplan}" + (f" (backup {backup})" if backup else ""))
+    return 0
+
+
+def _board_from_args(a):
+    """Placement-only board from --work and/or --board/--floorplan/--dsn/--sch."""
+    f = find_inputs(a.work) if a.work else {"board": None, "tracks": None, "floorplan": None, "dsn": None, "sch": None}
+    for k in ("board", "floorplan", "dsn", "sch"):
+        v = getattr(a, k, None)
+        if v:
+            f[k] = None if v == "none" else v
+    if not f["board"]:
+        return None, f
+    return load_board(f["board"], None, f["floorplan"], f["dsn"], f["sch"]), f
+
+
+def cmd_rules_check(a) -> int:
+    """List the accepted constraints the current (or a what-if) placement violates."""
+    from . import constraints as cons
+    board, f = _board_from_args(a)
+    if board is None:
+        print("error: board.json not found (use --work or --board)", file=sys.stderr)
+        return 2
+    if a.moves:
+        mv = _read_json(a.moves)
+        mv = mv.get("moves", mv) if isinstance(mv, dict) else mv
+        unknown = [m["ref"] for m in mv if m["ref"] not in board.comps]
+        if unknown:
+            print(f"error: unknown refs in moves: {unknown}", file=sys.stderr)
+            return 2
+        board = with_moves(board, mv)
+    warns: list = []
+    cs = cons.load(board, warns)
+    idx = cons.index(board, cs, warns)
+    vs = idx.check(board)
+    out = {"floorplan": f["floorplan"], "constraints": len(cs), "placement": len(idx.constraints),
+           "routing_rules": idx.routing, "violations": [
+               {"id": v["constraint"]["id"], "type": v["type"], "refs": v["refs"], "amount_mil": v["amount_mil"],
+                "detail": v["detail"]} for v in vs],
+           "penalty_mil": round(idx.penalty(board), 1), "warnings": warns}
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    print(f"{len(cs)} constraint(s) in {f['floorplan']}: {len(idx.constraints)} placement, {len(idx.routing)} routing; "
+          f"{len(vs)} violated, penalty {out['penalty_mil']} mil")
+    for v in out["violations"]:
+        print(f"  {v['id']} {v['type']}: {v['detail']} [{v['amount_mil']} mil]")
+    for w in warns:
+        print(f"  warning: {w}")
+    return 0
+
+
+def cmd_history(a) -> int:
+    from . import history as hist
+    mv = _read_json(a.moves)
+    delta = {}
+    for k, v in _kv(a.delta).items():
+        try:
+            delta[k] = float(v)
+        except ValueError:
+            delta[k] = v
+    try:
+        e = hist.record(a.history, mv, a.verdict, a.source, **delta)
+    except ValueError as ex:
+        print(f"error: {ex}", file=sys.stderr)
+        return 2
+    print(json.dumps(e, ensure_ascii=False) if a.json else
+          f"recorded {len(e['moves'])} move(s) as {e['verdict']} ({e['source']}) in {a.history}")
     return 0
 
 
@@ -273,8 +455,42 @@ def main(argv=None) -> int:
     an.add_argument("--no-whatif", action="store_true", help="skip what-if move evaluation (faster)")
     an.add_argument("--engine", choices=("global", "proxy"),
                     help="global = run the global router (default); proxy = RUDY / air-wire estimates only")
+    an.add_argument("--history", help="tabu history JSON (see `history record`): drop / demote moves tried before "
+                                      "without improvement")
     an.add_argument("--json", action="store_true", help="print a JSON brief instead of the Markdown summary")
     an.set_defaults(fn=cmd_analyze)
+
+    ru = sub.add_parser("rules", help="accepted placement rules (floorplan.json \"constraints\")")
+    rsub = ru.add_subparsers(dest="rules_cmd", required=True)
+    p = rsub.add_parser("accept", help="copy proposed rules of a report into floorplan.json constraints")
+    p.add_argument("--report", required=True, help="report.json, or the analysis output dir holding it")
+    p.add_argument("--ids", nargs="+", metavar="ID", help="rule ids from rules_proposed, e.g. R1 R3")
+    p.add_argument("--type", nargs="+", choices=("near", "orient", "keepout", "reserve_channel", "diff_pair",
+                                                 "plane_fanout"), help="every proposed rule of these types")
+    p.add_argument("--floorplan", required=True, help="floorplan.json to update (a .bak copy is written first)")
+    p.add_argument("--dry-run", action="store_true", help="show what would be added, write nothing")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_rules_accept)
+    p = rsub.add_parser("check", help="list accepted constraints the placement violates")
+    p.add_argument("--work", help="pcb-flow work dir (holds floorplan.json and work/board.json ...)")
+    p.add_argument("--board")
+    p.add_argument("--floorplan")
+    p.add_argument("--dsn", help="Specctra DSN for exact pads, or 'none'")
+    p.add_argument("--sch", help="schematic snapshot, or 'none'")
+    p.add_argument("--moves", help="JSON list of {ref, x?, y?, rot?} applied first (check a what-if)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_rules_check)
+
+    hs = sub.add_parser("history", help="tabu memory of tried moves")
+    hsub = hs.add_subparsers(dest="history_cmd", required=True)
+    p = hsub.add_parser("record", help="append the outcome of a set of moves")
+    p.add_argument("--history", required=True, help="history JSON (created if missing)")
+    p.add_argument("--moves", required=True, help="JSON list of {ref, x, y, rot} (or {moves: [...]}, e.g. a bundle)")
+    p.add_argument("--verdict", required=True, choices=("better", "worse", "tie"))
+    p.add_argument("--source", default="manual", choices=("verify", "diff", "manual"))
+    p.add_argument("--delta", action="append", metavar="KEY=VALUE", help="outcome, e.g. score_route=+3.1 (repeatable)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_history)
 
     df = sub.add_parser("diff", help="compare two analysis runs")
     df.add_argument("before")

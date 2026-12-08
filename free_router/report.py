@@ -29,6 +29,8 @@ def issue_key(i: dict) -> str:
     d = i.get("detail", {})
     if k in ("decap_loop", "pin_escape"):
         return f"{k}:{d.get('part')}" + (f":{d['side']}" if d.get("side") else "")
+    if k == "constraint" and d.get("constraint"):
+        return f"{k}:{d['constraint']}"
     if k == "crossing" and d.get("bundle"):
         return f"{k}:{'-'.join(d['bundle'])}"
     if k == "detour":
@@ -104,6 +106,8 @@ def _fmt_sugg(s: dict) -> str:
             extra.append(f"CONFLICTS with {', '.join(s['conflicts_with'])}")
         if s.get("depends_on"):
             extra.append(f"assumes {s['depends_on']} stays put")
+        if s.get("tabu"):
+            extra.append(f"TRIED BEFORE: {s['tabu']['verdict']} ({s['tabu']['source']}, {s['tabu']['time']})")
         return txt + " [" + "; ".join(e for e in extra if e) + "]"
     if a == "make_room":
         return f"make room for {s['ref']} near {s['near_pin']} (no legal spot now)"
@@ -188,28 +192,48 @@ def summary_md(d: dict, top: int = 12) -> str:
             L.append("Not in the bundle: " + "; ".join(f"{k}: {', '.join(v[:8])}{' …' if len(v) > 8 else ''}"
                                                        for k, v in sk.items()))
         L.append("")
+    cs = d.get("constraints") or {}
+    rej, tabu = d.get("rejected_by_constraint") or [], d.get("tabu") or []
+    if cs.get("accepted") or rej or tabu:
+        L.append(f"## Accepted constraints ({cs.get('accepted', 0)}): {cs.get('violations', 0)} violated, "
+                 f"penalty {cs.get('penalty_mil') or 0} mil (issues `CN*`)")
+        for w in cs.get("warnings", [])[:5]:
+            L.append(f"- warning: {w}")
+        if rej:
+            L.append(f"- rejected (would violate a constraint): " + "; ".join(
+                f"{x.get('issue')}/{x['ref']} → {', '.join(v['constraint'] for v in x['violates'])}" for x in rej[:10])
+                     + (" …" if len(rej) > 10 else ""))
+        if tabu:
+            L.append(f"- tried before (history): " + "; ".join(
+                f"{x.get('issue')}/{x['ref']} {x['verdict']} → {x['action']}" for x in tabu[:10])
+                     + (" …" if len(tabu) > 10 else ""))
+        L.append("")
     rules = d.get("rules_proposed", [])
     if rules:
-        L.append(f"## Proposed rules ({len(rules)})")
+        L.append(f"## Proposed rules ({len(rules)}; accept with `free-router rules accept --ids ...`)")
         groups = {}
         for ru in rules:
             groups.setdefault(ru["type"], []).append(ru)
+        rid = lambda x: f"{x['id']} " if x.get("id") else ""
         for t, rs in groups.items():
             if t == "near":
-                L.append(f"- near ({len(rs)}): " + ", ".join(f"{x['ref']}→{x['pin']}≤{x['max_mil']:g}" for x in rs[:20])
-                         + (" …" if len(rs) > 20 else ""))
+                L.append(f"- near ({len(rs)}): " + ", ".join(f"{rid(x)}{x['ref']}→{x['pin']}≤{x['max_mil']:g}"
+                                                            for x in rs[:20]) + (" …" if len(rs) > 20 else ""))
             elif t == "orient":
-                L.append("- orient: " + ", ".join(f"{x['ref']}={x['allowed']}" for x in rs))
+                L.append("- orient: " + ", ".join(f"{rid(x)}{x['ref']}={x['allowed']}" for x in rs))
             elif t == "keepout":
-                L.append("- keepout: " + "; ".join(f"{x['except_nets_of']} band {x['rect']}" for x in rs))
+                L.append("- keepout: " + "; ".join(f"{rid(x)}{x['except_nets_of']} band {x['rect']}" for x in rs))
             elif t == "reserve_channel":
-                L.append("- reserve_channel: " + "; ".join(f"{x['region']} ≥{x['min_width_mil']} mil ({len(x['nets'])} nets)" for x in rs))
+                L.append("- reserve_channel: " + "; ".join(
+                    f"{rid(x)}{x['region']} ≥{x['min_width_mil']} mil ({len(x['nets'])} nets)" for x in rs))
             elif t == "plane_fanout":
-                L.append("- plane_fanout: " + ", ".join(f"{x['net']}→{'/'.join(x['layers'])}" for x in rs))
+                L.append("- plane_fanout: " + ", ".join(f"{rid(x)}{x['net']}→{'/'.join(x['layers'])}" for x in rs))
             elif t == "diff_pair":
-                L.append("- diff_pair: " + ", ".join(f"{x['p']}/{x['n']}" for x in rs))
+                L.append("- diff_pair: " + ", ".join(f"{rid(x)}{x['p']}/{x['n']}" for x in rs))
             else:
-                L.append(f"- {t}: {len(rs)}")
+                L.append(f"- {t}: " + ", ".join(rid(x).strip() or "?" for x in rs))
+        if d.get("rules_already_accepted"):
+            L.append(f"- not repeated (already accepted): {len(d['rules_already_accepted'])}")
         L.append("")
     return "\n".join(L)
 

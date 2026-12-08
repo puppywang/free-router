@@ -170,10 +170,12 @@ class ProxyModel:
 def improves(gain: dict, w_cross: float = 1.0, w_mm: float = 0.05, w_over: float = 2.0) -> float:
     """Scalar improvement (positive = better).
 
-    With global-route verification (gr_* keys) the routed estimate dominates: overflow, then vias, then wire;
-    air-wire crossings keep a small weight as a tie-breaker for what the detailed router will face.
+    With global-route verification (gr_* keys) the gain is the change of the pre-route estimate `route_cost`
+    (analyze.ROUTE_COST_WEIGHTS: global-route wire, air-wire crossings, overflow). The global router's via count is
+    left out: the step 2a calibration found it does not rank routed vias (docs/roadmap.md); crossings do.
     """
     if "gr_overflow" in gain:
-        return -(3.0 * gain["gr_overflow"] + 1.0 * gain["gr_vias"] + w_mm * gain["gr_wire_mm"]
-                 + 0.2 * gain["crossings"] + 5.0 * gain["gr_failed"])
+        from .analyze import ROUTE_COST_WEIGHTS as W  # late: analyze imports this module
+        return -(W["gr_overflow"] * gain["gr_overflow"] + W["gr_wire_mm"] * gain["gr_wire_mm"]
+                 + W["crossings"] * gain["crossings"] + 5.0 * gain["gr_failed"])
     return -(w_cross * gain["crossings"] + w_mm * gain["mst_mm"] + w_over * gain["rudy_overflow"])

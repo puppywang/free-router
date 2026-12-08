@@ -189,6 +189,65 @@ def cmd_score(a) -> int:
     return 0
 
 
+def _layout_source(a):
+    """--case (frozen bench fixture) or --work (live pcb-flow dir) -> (cases cfg, input files, router case)."""
+    from . import bench, optimize
+    if bool(a.case) == bool(a.work):
+        raise SystemExit("error: give exactly one of --case or --work")
+    if a.case:
+        cfg = bench.load_cases(a.cases)
+        case = next((c for c in cfg["cases"] if c["name"] == a.case), None)
+        if case is None:
+            raise SystemExit(f"error: case {a.case} not in {a.cases}")
+        d = os.path.join(cfg["fixtures"], a.case)
+        files = {"board": os.path.join(d, "board.json"), "floorplan": os.path.join(d, "floorplan.json"),
+                 "dsn": os.path.join(d, "route_raw.dsn"), "sch": os.path.join(d, "sch.json")}
+        files = {k: v for k, v in files.items() if os.path.isfile(v)}
+        return cfg, files, case
+    prep = a.dsn_prep or os.environ.get("EASYEDA_DSN_PREP")
+    if not prep:
+        raise SystemExit("error: --work needs --dsn-prep (easyeda-all-in-one-mcp/pcb-flow/dsn_prep.py) "
+                         "or EASYEDA_DSN_PREP")
+    files = optimize.work_files(a.work)
+    if a.dsn:
+        files["dsn"] = a.dsn
+    if not files.get("board") or not files.get("dsn"):
+        raise SystemExit(f"error: {a.work}: board.json or route_raw.dsn not found")
+    # route like the MCP does for this board: its floorplan's router settings on top of the bench defaults
+    spec = _read_json(files["floorplan"]) if files.get("floorplan") else {}
+    case = {"params": {k: str(v) for k, v in (spec.get("router_params") or {}).items()}}
+    return {"dsn_prep": os.path.abspath(prep), "_base": os.getcwd()}, files, case
+
+
+def cmd_optimize(a) -> int:
+    from . import optimize
+    cfg, files, case = _layout_source(a)
+    say = lambda s: print("  " + s, flush=True)  # noqa: E731
+    if a.cmd == "verify":
+        sets = {}
+        for p in a.moves:
+            mv = _read_json(p)
+            mv = mv.get("moves", mv) if isinstance(mv, dict) else mv
+            sets[os.path.splitext(os.path.basename(p))[0]] = mv
+        out = a.out or os.path.join("runs", "verify-" + time.strftime("%Y%m%d-%H%M%S"))
+        print(f"verify -> {out}", flush=True)
+        doc = optimize.verify(cfg, files, sets, out, a.seeds, a.jobs, a.tie, case, _kv(a.set) or None, say)
+    else:
+        opts = {"iters": a.iters, "chains": a.chains, "finalists": a.finalists, "min_gain": a.min_gain,
+                "max_moves": a.max_moves, "seeds": a.seeds, "jobs": a.jobs, "tie": a.tie,
+                "with_bundle": not a.no_bundle, "move_connectors": a.move_connectors,
+                "move_ui": a.move_ui, "lock": a.lock or []}
+        out = a.out or os.path.join("runs", "optimize-" + time.strftime("%Y%m%d-%H%M%S"))
+        print(f"optimize -> {out}", flush=True)
+        doc = optimize.run(cfg, files, out, opts, case, _kv(a.set) or None, say)
+    md = optimize.summary_md(doc)
+    with open(os.path.join(out, "summary.md"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(md)
+    print()
+    print(md)
+    return 0
+
+
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -283,6 +342,37 @@ def main(argv=None) -> int:
     p.add_argument("before")
     p.add_argument("after")
     p.set_defaults(fn=cmd_bench)
+
+    for name, hlp in (("optimize", "search better placements, screen them, verify the best with Freerouting"),
+                      ("verify", "route the base layout and given move sets with Freerouting (several seeds), compare")):
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("--case", help="bench case name (frozen fixture from --cases)")
+        p.add_argument("--cases", default=os.path.join("bench", "cases.local.json"))
+        p.add_argument("--work", help="pcb-flow work dir (board.json, floorplan.json, route_raw.dsn, sch.json)")
+        p.add_argument("--dsn-prep", help="dsn_prep.py of the MCP (with --work; or EASYEDA_DSN_PREP)")
+        p.add_argument("--dsn", help="raw DSN export of the layout (with --work; default <work>/route_raw.dsn)")
+        p.add_argument("--seeds", type=int, default=4, help="routing-order seeds per routed layout")
+        p.add_argument("--jobs", type=int, default=8, help="Freerouting runs in parallel")
+        p.add_argument("--tie", type=float, default=5.0, help="routed-score difference treated as noise")
+        p.add_argument("--set", action="append", metavar="KEY=VALUE", help="extra Freerouting router setting")
+        p.add_argument("--out")
+        if name == "verify":
+            p.add_argument("--moves", nargs="+", required=True,
+                           help="JSON move lists [{ref, x, y, rot}] (or {\"moves\": [...]}), one candidate per file")
+        else:
+            p.add_argument("--iters", type=int, default=4000, help="annealing steps per chain")
+            p.add_argument("--chains", type=int, default=8, help="independent search chains (processes)")
+            p.add_argument("--finalists", type=int, default=2,
+                           help="candidates of each search kind (free / move-limited) verified with Freerouting")
+            p.add_argument("--max-moves", type=int, default=8,
+                           help="move limit of half the chains (0: all chains unlimited)")
+            p.add_argument("--min-gain", type=float, default=3.0,
+                           help="estimate gain a search candidate needs before it is routed")
+            p.add_argument("--no-bundle", action="store_true", help="do not verify the analyser's own move bundle")
+            p.add_argument("--move-connectors", action="store_true", help="let the search move connectors")
+            p.add_argument("--move-ui", action="store_true", help="let the search move keys, LEDs, holes, test points")
+            p.add_argument("--lock", nargs="+", help="parts the search must not move (also floorplan optimize.lock)")
+        p.set_defaults(fn=cmd_optimize)
 
     a = ap.parse_args(argv)
     return a.fn(a)

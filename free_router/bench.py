@@ -20,6 +20,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -193,7 +194,9 @@ def _kill_tree(proc):
 # Always passed unless a run overrides it. Freerouting's automatic neck-down narrows traces near small pins to
 # 3 mil: below the fab minimum, and widening them back to the net rule on import breaks pad clearance (step 2b DRC).
 # Turning it off cost nothing measurable on rc4 / h723 / case3 (4 seeds each).
-ROUTER_FIXED = {"automatic_neckdown": "false"}
+# Fixed router settings. fanout / max_threads are also in the user's freerouting.json (%APPDATA%/freerouting), which
+# every Freerouting build reads at a lower priority than the command line; set here so results don't depend on it.
+ROUTER_FIXED = {"automatic_neckdown": "false", "fanout.enabled": "false", "max_threads": "1"}
 
 
 def router_args(exe, dsn, ses, passes, timeout_s, optimize=False, params=None) -> list:
@@ -208,9 +211,20 @@ def router_args(exe, dsn, ses, passes, timeout_s, optimize=False, params=None) -
     return args
 
 
+def router_userdata() -> str:
+    """Freerouting's user data folder for bench runs (FREEROUTING__USER_DATA_PATH, default <temp>/free-router-freerouting).
+
+    Kept apart from the user's own (%APPDATA%/freerouting): a build with another version string re-saves the
+    freerouting.json it finds there and drops its router settings, which changes every later run of any build."""
+    path = os.environ.get("FREEROUTING__USER_DATA_PATH") or os.path.join(tempfile.gettempdir(), "free-router-freerouting")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def run_router(args, log_path, timeout_s) -> dict:
     """Run the router with a hard limit (its own budget + 30 s); on overrun kill it with its children."""
-    env = {**os.environ, "FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS": "true"}
+    env = {**os.environ, "FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS": "true",
+           "FREEROUTING__USER_DATA_PATH": router_userdata()}
     kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     t0 = time.time()
     with open(log_path, "w", encoding="utf-8", errors="replace") as log:

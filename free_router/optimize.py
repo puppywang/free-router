@@ -41,7 +41,8 @@ from .analyze import DEFAULTS as AN_DEFAULTS, analyze
 from .congestion import Grid
 from .io_easyeda import find_inputs, load_board
 from .placement import find_legal_near, legal, transformed, with_moves
-from .semantic import crystal_analysis, decap_analysis, detect_diff_pairs, gnd_nets, series_parts
+from .escape import outward, side_of
+from .semantic import crystal_analysis, decap_analysis, decap_target, detect_diff_pairs, gnd_nets, series_parts
 from .whatif import ProxyModel
 
 MIL2MM = 0.0254
@@ -285,6 +286,8 @@ class Search:
         self.max_moved = self.o.get("max_moved")
         self.moved: set = set()
         self.mix = dict(MIX) if self.max_moved is None else {**MIX, "restore": 0.15}
+        if self.cidx is not None and any(c["type"] == "near" for c in cs):
+            self.mix["near"] = 0.15  # accepted near rules: put violators next to their pin
         tot = sum(self.mix.values())
         self.mix = {k: v / tot for k, v in self.mix.items()}
         self.stats = {k: [0, 0] for k in self.mix}  # kind -> [proposed, accepted]
@@ -368,6 +371,30 @@ class Search:
                 return out
         return None
 
+    def _near_fix(self):
+        """Put a part that violates an accepted `near` rule next to its target pin (the analyser's decap placement,
+        legalised with the floorplan clearance). Its nets are often planes, so `pull` cannot get it there."""
+        vs = [v for v in self.cidx.check(self.b)
+              if v["type"] == "near" and v.get("target_pad") and v["constraint"]["ref"] in self.mov_set]
+        if not vs:
+            return None
+        v = vs[int(self.rng.integers(len(vs)))]
+        c = self.b.comps[v["constraint"]["ref"]]
+        tref, _, num = v["target_pad"].partition(".")
+        pad = _pad(self.b, tref, num)
+        if pad is None:
+            return None
+        if c.is_two_pin:
+            t, _ = decap_target(self.b, c, pad)
+            if t is None:
+                return None
+            nc = self._legal_at(c, t.x, t.y, [t.rot, (t.rot + 180) % 360], 120.0)
+        else:
+            ox, oy = outward(side_of(self.b.comps[tref], pad))
+            off = max(pad.w, pad.h) / 2 + 25 + max(c.bbox[2] - c.bbox[0], c.bbox[3] - c.bbox[1]) / 2
+            nc = self._legal_at(c, pad.x + ox * off, pad.y + oy * off, [c.rot, (c.rot + 90) % 360], 200.0)
+        return [nc] if nc is not None else None
+
     def _restore(self):
         """Put a moved part back where it was (lets a move-limited chain trade one moved part for another)."""
         moved = sorted(self.moved)
@@ -380,6 +407,7 @@ class Search:
         kinds = list(mix)
         kind = kinds[int(self.rng.choice(len(kinds), p=np.asarray([mix[k] for k in kinds])))]
         f = {"pull": self._pull, "rotate": self._rotate, "swap": self._swap, "restore": self._restore,
+             "near": self._near_fix,
              "shift": lambda: self._shift(temp_frac), "group": lambda: self._group(temp_frac)}[kind]
         return kind, f()
 
@@ -551,9 +579,14 @@ def route_all(cfg, case, cands: list, out_dir: str, seeds: int, jobs: int, param
         c["actual"] = calib._actual(by[c["id"]])
 
 
-def decide(base: dict, cands: list, tie: float) -> dict:
-    """Pick the winner among routed candidates, or none. Lower scores are better."""
+def decide(base: dict, cands: list, tie: float, w_con: float = OPTS["w_constraint"], con_min: float = 100.0) -> dict:
+    """Pick the winner among routed candidates, or none. Lower scores are better.
+
+    With accepted constraints (constraint_mil on base and candidates): more violation rejects; a candidate that
+    routes within the noise of the base but cuts the violation by at least con_min mil also counts as better.
+    Winners rank by routed-score change + w_con * violation change."""
     b = base["actual"]
+    con0 = base.get("constraint_mil")
     rows = []
     for c in cands:
         a = c["actual"]
@@ -562,7 +595,10 @@ def decide(base: dict, cands: list, tie: float) -> dict:
             continue
         d_route = round(a["score_route"] - b["score_route"], 2)
         d_full = round(a["score"] - b["score"], 2)
+        d_con = round(c["constraint_mil"] - con0, 1) if con0 is not None and c.get("constraint_mil") is not None else 0.0
         reasons = []
+        if d_con > 1.0:
+            reasons.append(f"accepted constraints violated by {d_con:g} mil more")
         if c.get("illegal"):
             reasons.append(f"overlaps or leaves the board: {c['illegal']}")
         if a["gate_rate"] < b["gate_rate"]:
@@ -574,15 +610,16 @@ def decide(base: dict, cands: list, tie: float) -> dict:
         elif d_route >= tie:
             v = "worse"
         elif d_route > -tie:
-            v = "tie"
+            v = "better" if d_con <= -con_min else "tie"
         elif d_full > tie:  # routes better, but the diff-pair part got worse
             v = "rejected"
             reasons.append(f"full score (with diff pairs) worse by {d_full}")
         else:
             v = "better"
-        rows.append({"id": c["id"], "verdict": v, "d_score_route": d_route, "d_score": d_full, "reasons": reasons})
+        rows.append({"id": c["id"], "verdict": v, "d_score_route": d_route, "d_score": d_full, "d_constraint_mil": d_con,
+                     "rank": round(d_route + w_con * d_con, 2), "reasons": reasons})
     better = [r for r in rows if r["verdict"] == "better"]
-    win = min(better, key=lambda r: r["d_score_route"])["id"] if better else None
+    win = min(better, key=lambda r: r["rank"])["id"] if better else None
     return {"winner": win, "rows": rows, "tie": tie}
 
 
@@ -649,14 +686,18 @@ def run(cfg: dict, files: dict, out_dir: str, opts: dict | None = None, case: di
     with ProcessPoolExecutor(max_workers=max(1, min(len(dirs), os.cpu_count() or 1))) as ex:
         ests = list(ex.map(_estimate, dirs))
     base_row = {"id": "base", "source": "base", "moves": [], "dir": base_dir, "estimate": ests[0]}
+    constraint_mil(base, [base_row] + cands)
+    w = o["w_constraint"]
     for c, e in zip(cands, ests[1:]):
         c["estimate"] = e
         c["d_est"] = round((e["est_score"] or 0) - (ests[0]["est_score"] or 0), 1)
-    cands.sort(key=lambda c: c["estimate"]["est_score"] if c["estimate"]["est_score"] is not None else 1e9)
+        # what the search optimised: the estimate plus the accepted-constraint violation
+        c["d_screen"] = round(c["d_est"] + w * ((c.get("constraint_mil") or 0) - (base_row.get("constraint_mil") or 0)), 1)
+    cands.sort(key=lambda c: c["d_screen"])
     # differences the estimate cannot resolve are not worth a minute of routing per seed (step 2a)
     finalists = []
     for src in ("search", "search-small"):
-        finalists += [c for c in cands if c["source"] == src and c["d_est"] <= -o["min_gain"]][: o["finalists"]]
+        finalists += [c for c in cands if c["source"] == src and c["d_screen"] <= -o["min_gain"]][: o["finalists"]]
     finalists += [c for c in cands if not c["source"].startswith("search")]  # the bundle is always verified
     for c in cands:
         say(f"  {c['id']}: {len(c['moves'])} moves, est {c['estimate']['est_score']} ({c['d_est']:+})"
@@ -666,12 +707,12 @@ def run(cfg: dict, files: dict, out_dir: str, opts: dict | None = None, case: di
     say(f"verify: base + {len(finalists)} x {o['seeds']} seeds with Freerouting")
     route_all(cfg, _router_case(case), [base_row] + finalists, out_dir, o["seeds"], o["jobs"],
               {**calib.DEFAULT_PARAMS, **(params or {})}, say)
-    dec = decide(base_row, finalists, o["tie"])
+    dec = decide(base_row, finalists, o["tie"], o["w_constraint"])
     # the best small edit too: an agent may prefer 8 moves for part of the gain over a re-placement
     if o["max_moves"]:
         small = {c["id"] for c in finalists if len(c["moves"]) <= o["max_moves"]}
         better = [r for r in dec["rows"] if r["verdict"] == "better" and r["id"] in small]
-        dec["winner_small"] = min(better, key=lambda r: r["d_score_route"])["id"] if better else None
+        dec["winner_small"] = min(better, key=lambda r: r["rank"])["id"] if better else None
         dec["max_moves"] = o["max_moves"]
     doc.update({"base": base_row, "candidates": cands, "decision": dec, "seconds": round(time.time() - t0, 1)})
     doc["history_recorded"] = record_history(o.get("history"), finalists, dec)
@@ -704,6 +745,7 @@ def verify(cfg: dict, files: dict, move_sets: dict, out_dir: str, seeds: int = 4
         write_candidate(geo, base, mv, c["dir"])
         cands.append(c)
     base_row = {"id": "base", "source": "base", "moves": [], "dir": base_dir}
+    constraint_mil(base, [base_row] + cands)
     route_all(cfg, _router_case(case), [base_row] + cands, out_dir, seeds, jobs,
               {**calib.DEFAULT_PARAMS, **(params or {})}, say)
     doc = {"meta": {"tool": "free-router verify", "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "inputs": files,
@@ -713,6 +755,17 @@ def verify(cfg: dict, files: dict, move_sets: dict, out_dir: str, seeds: int = 4
     doc["history_recorded"] = record_history(history, cands, doc["decision"])
     _save(out_dir, doc)
     return doc
+
+
+def constraint_mil(base, rows: list) -> None:
+    """Accepted-constraint violation (mil) of each layout dir in rows -> row["constraint_mil"]; nothing without
+    constraints."""
+    cs = cons.load(base)
+    if not cs:
+        return
+    idx = cons.index(base, cs)
+    for r in rows:
+        r["constraint_mil"] = round(idx.penalty(load_fixture(r["dir"])), 1)
 
 
 HISTORY_MAX_MOVES = 8  # a verdict on a re-placement says little about any single move in it: not recorded
@@ -768,13 +821,19 @@ def summary_md(doc: dict) -> str:
         L += ["## 搜索", "", "| 链 | 代理代价 起点 → 最好 | 动过的器件 | 剪枝后代价 | 剪枝后移动数 | 用时 s |", "|---|---|---|---|---|---|"]
         for ch in doc["chains"]:
             L.append(f"| {ch['seed']} | {ch['start']} → {ch['best']} | {ch['best_moved']} | {ch['cost']} | {len(ch['moves'])} | {ch['seconds']} |")
-        L += ["", "## 粗筛（全局布线估计 `route_cost`）", "", "| 候选 | 来源 | 移动数 | 估计 | 相对原布局 |", "|---|---|---|---|---|",
-              f"| base | 原布局 | 0 | {_f(doc['base']['estimate']['est_score'])} | — |"]
+        con = doc["base"].get("constraint_mil") is not None
+        L += ["", "## 粗筛（全局布线估计 `route_cost`）", "",
+              "| 候选 | 来源 | 移动数 | 估计 | 相对原布局 |" + (" 约束违反 mil | 排序值 |" if con else ""),
+              "|---|---|---|---|---|" + ("---|---|" if con else ""),
+              f"| base | 原布局 | 0 | {_f(doc['base']['estimate']['est_score'])} | — |"
+              + (f" {_f(doc['base']['constraint_mil'])} | — |" if con else "")]
         for c in doc["candidates"]:
-            L.append(f"| {c['id']} | {c['source']} | {len(c['moves'])} | {_f(c['estimate']['est_score'])} | {c['d_est']:+.1f} |")
+            L.append(f"| {c['id']} | {c['source']} | {len(c['moves'])} | {_f(c['estimate']['est_score'])} | {c['d_est']:+.1f} |"
+                     + (f" {_f(c.get('constraint_mil'))} | {c.get('d_screen', 0):+.1f} |" if con else ""))
         L.append("")
-    L += ["## Freerouting 精评", "", "| 候选 | 布线分 均值 | 标准差 | 全分 | 信号过孔 | 总线长 mm | 未布通 | 门槛通过率 | 结论 |",
-          "|---|---|---|---|---|---|---|---|---|"]
+    con = doc["base"].get("constraint_mil") is not None
+    L += ["## Freerouting 精评", "", "| 候选 | 布线分 均值 | 标准差 | 全分 | 信号过孔 | 总线长 mm | 未布通 | 门槛通过率 |"
+          + (" 约束违反 mil |" if con else "") + " 结论 |", "|---|---|---|---|---|---|---|---|---|" + ("---|" if con else "")]
     verdict = {r["id"]: r for r in dec["rows"]}
     zh = {"better": "更好", "worse": "更差", "tie": "持平", "rejected": "否决", "error": "出错"}
     for c in [doc["base"]] + [c for c in doc["candidates"] if "actual" in c]:
@@ -784,7 +843,8 @@ def summary_md(doc: dict) -> str:
         if v and v.get("reasons"):
             vt += "：" + "；".join(v["reasons"])
         L.append(f"| {c['id']} | {_f(a.get('score_route'))} | {_f(a.get('score_route_sd'))} | {_f(a.get('score'))} | "
-                 f"{_f(a.get('vias_signal'))} | {_f(a.get('total_mm'))} | {_f(a.get('unrouted'))} | {_f(a.get('gate_rate'), 2)} | {vt} |")
+                 f"{_f(a.get('vias_signal'))} | {_f(a.get('total_mm'))} | {_f(a.get('unrouted'))} | {_f(a.get('gate_rate'), 2)} |"
+                 + (f" {_f(c.get('constraint_mil'))} |" if con else "") + f" {vt} |")
     for win in dict.fromkeys(w for w in (dec.get("winner_small"), dec["winner"]) if w):
         mv = by_id[win]["moves"]
         L += ["", f"## `{win}` 的移动（{len(mv)} 个，坐标 mil）", "", "| 器件 | x | y | rot |", "|---|---|---|---|"]

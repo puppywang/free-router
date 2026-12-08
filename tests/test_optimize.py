@@ -152,6 +152,18 @@ class Optimize(unittest.TestCase):
             farther = transformed(b.comps["R3"], 300, 200, 0)
             self.assertFalse(s.check([farther])[0])  # the violation may not grow
 
+    def test_decide_with_constraints(self):
+        def a(route, con):
+            return {"actual": {"score_route": route, "score": route, "gate_rate": 1.0, "pre_existing": 0},
+                    "constraint_mil": con}
+        base = a(100.0, 1000.0)
+        cands = [{"id": "fixes", **a(102.0, 200.0)}, {"id": "routes", **a(92.0, 1000.0)},
+                 {"id": "breaks", **a(80.0, 1200.0)}, {"id": "same", **a(99.0, 990.0)}]
+        dec = optimize.decide(base, cands, 5.0, w_con=0.01)
+        v = {r["id"]: r["verdict"] for r in dec["rows"]}
+        self.assertEqual(v, {"fixes": "better", "routes": "better", "breaks": "rejected", "same": "tie"})
+        self.assertEqual(dec["winner"], "routes")  # -8 beats +2 - 8 = -6
+
     def test_history_records_small_sets_only(self):
         from free_router import history as hist
         with tempfile.TemporaryDirectory() as d:

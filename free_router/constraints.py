@@ -420,9 +420,12 @@ class ConstraintIndex:
             v = {"constraint": c, "type": c["type"], "refs": [], "amount_mil": round(amount, 1), "detail": ""}
             if c["type"] == "near":
                 _, _, ra, rb, pairs, mx = t0
+                pa, pb = board.comps[ra].pads, board.comps[rb].pads
+                i, j = min(pairs, key=lambda ij: math.hypot(pa[ij[0]].x - pb[ij[1]].x, pa[ij[0]].y - pb[ij[1]].y))
                 v["refs"] = [ra, rb]
                 d = mx + amount
                 v["dist_mil"] = round(d, 1)
+                v["pad"], v["target_pad"] = pa[i].key, pb[j].key
                 v["detail"] = (f"{ra} is {d:.0f} mil ({d * MIL2MM:.2f} mm) from {c['pin']}, "
                                f"max {mx:g} mil ({mx * MIL2MM:.2f} mm)")
             elif c["type"] == "orient":

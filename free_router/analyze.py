@@ -13,13 +13,14 @@ from collections import Counter, defaultdict
 import numpy as np
 
 from . import __version__
+from . import constraints as cons
 from .congestion import Grid, hotspots, mst_edges, routed_map, routing_nets, rudy_map, total_overflow
 from .copper import CopperGraph, connectivity_report, net_routed_length
 from .crossing import airwires, crossing_summary, crossings
 from .escape import escape_analysis, outward
 from .groute import GlobalRouter
 from .model import Board
-from .placement import find_legal_near, legal, transformed, with_moves
+from .placement import find_legal_near, legal, rect_overlap, transformed, with_moves
 from .semantic import crystal_analysis, decap_analysis, decap_target, diffpair_analysis, series_parts
 from .whatif import ProxyModel, improves
 
@@ -74,7 +75,7 @@ DEFAULTS = {
 
 # issue kinds this version can report (diff uses it to tell "new problem" from "new check")
 CHECKS = ("unrouted", "dangling_copper", "congestion", "crossing", "pin_escape", "decap_loop", "crystal", "diffpair",
-          "detour", "plane_net_traces")
+          "detour", "plane_net_traces", "constraint")
 
 
 def _r(v, n=1):
@@ -100,6 +101,13 @@ class Analyzer:
         self.timing: dict = {}
         self._proxy = None
         self.gr = None
+        # accepted constraints: floorplan.json "constraints" (+ cfg "constraints", e.g. from --config)
+        self.cwarn: list = []
+        spec_c = board.source.get("spec", {}).get("constraints") or []
+        extra = self.cfg.pop("constraints", None) or []
+        self.constraints = cons.load((spec_c if isinstance(spec_c, list) else []) + list(extra), self.cwarn)
+        self.cidx = cons.index(board, self.constraints, self.cwarn) if self.constraints else None
+        self.rejected: list = []  # suggestions dropped because they would violate an accepted constraint
 
     # ------------------------------------------------------------------ helpers
     def _t(self, name, t0):
@@ -229,8 +237,134 @@ class Analyzer:
         kw["suggestions"] = [s for s in kw.get("suggestions", [])
                              if not (s.get("action") == "move" and math.hypot(s.get("dx", 99), s.get("dy", 99)) < 10.0)]
         issue = {"kind": kind, "severity": round(float(min(1.0, max(0.0, severity))), 3), **kw}
+        issue["suggestions"] = self._filter_suggestions(issue, issue["suggestions"])
         self.issues.append(issue)
         return issue
+
+    # ------------------------------------------------------------------ accepted constraints
+    def _filter_suggestions(self, issue, suggs):
+        """Drop moves that would newly violate (or worsen) an accepted constraint; a group (crystal + load caps)
+        is judged together and dropped together."""
+        if self.cidx is None:
+            return suggs
+        groups = defaultdict(list)
+        for s in suggs:
+            if s.get("action") in ("move", "move_rotate") and s.get("ref") in self.b.comps:
+                groups[s.get("group") or id(s)].append(s)
+        drop = set()
+        for g in groups.values():
+            mv = [{"ref": s["ref"], "x": s["x"], "y": s["y"], "rot": s["rot"]} for s in g]
+            bad = self.cidx.worsened(self.b, with_moves(self.b, mv), [m["ref"] for m in mv])
+            if bad:
+                drop |= {id(s) for s in g}
+                for s in g:
+                    self.rejected.append({"_issue": issue, "ref": s["ref"], "to": {"x": s["x"], "y": s["y"], "rot": s["rot"]},
+                                          "why": s.get("why"), "violates": [
+                                              {"constraint": c["id"], "type": c["type"], "before_mil": a, "after_mil": b}
+                                              for c, a, b in bad]})
+        return [s for s in suggs if id(s) not in drop]
+
+    def _bundle_veto(self, unit, trial, new_pose):
+        """Extra bundle filter (hook in _suggested_moves): reason to skip this unit, or None."""
+        if self.cidx is not None:
+            bad = self.cidx.worsened(self.b, trial, list(new_pose))
+            if bad:
+                ids = ", ".join(sorted({c["id"] for c, _, _ in bad}))
+                for m in unit:
+                    self.rejected.append({"issue": m["issue"], "ref": m["ref"], "to": dict(m["to"]), "why": m["why"],
+                                          "in_bundle": True, "violates": [
+                                              {"constraint": c["id"], "type": c["type"], "before_mil": a, "after_mil": b}
+                                              for c, a, b in bad]})
+                return f"together with the bundle it violates accepted constraint {ids}"
+        return None
+
+    def _no_whatif(self):
+        return {"gain": {}, "legal": True, "blocked_by": {}}
+
+    def _ev(self, mv):
+        return self._verify(mv, self._eval(mv)) if self.cfg["whatif"] else self._no_whatif()
+
+    def _push_out(self, c, rect, margin=10.0):
+        """Nearest legal pose of part c (same rotation) whose body is clear of rect, or None."""
+        b = c.bbox
+        shifts = [(rect[0] - b[2] - margin, 0.0), (rect[2] - b[0] + margin, 0.0),
+                  (0.0, rect[1] - b[3] - margin), (0.0, rect[3] - b[1] + margin)]
+        for dx, dy in sorted(shifts, key=lambda d: abs(d[0]) + abs(d[1])):
+            t, _ = find_legal_near(self.b, c, c.x + dx, c.y + dy, [c.rot], step=10.0, radius=120.0)
+            if t is not None and rect_overlap(t.bbox, rect) == 0:
+                return t
+        return None
+
+    def _issues_constraints(self):
+        """Accepted constraints the current placement violates, with a fix where one is obvious."""
+        if self.cidx is None:
+            return {}
+        b = self.b
+        vs = self.cidx.check(b)
+        moved = {s["ref"]: i for i in self.issues for s in i.get("suggestions", [])
+                 if s.get("action") in ("move", "move_rotate")}
+        for v in vs:
+            c, t, amt = v["constraint"], v["type"], v["amount_mil"]
+            sugg, also = [], None
+            if t == "near":
+                ref, tref = v["refs"]
+                region = _union_rect([b.comps[ref].bbox, b.comps[tref].bbox])
+                sev = 0.5 + 0.5 * min(1.0, amt / max(50.0, c["max_mil"]))
+                if ref in moved:
+                    also = moved[ref]
+                elif _movable(b, ref):
+                    tgt = b.pad(v["target_pad"])
+                    tc, _ = decap_target(b, b.comps[ref], tgt)
+                    if tc is not None:
+                        mv = [{"ref": ref, "x": tc.x, "y": tc.y, "rot": tc.rot}]
+                        after = self.cidx.amounts(with_moves(b, mv), [ref]).get(c["id"], 0.0)
+                        if after < amt:
+                            d_after = c["max_mil"] + after
+                            sugg.append(self._move_dict(tc, f"satisfy {c['id']}: within {c['max_mil']:g} mil of "
+                                                            f"{c['pin']}", self._ev(mv),
+                                                        {"near_pin": v["target_pad"], "constraint": c["id"],
+                                                         "dist_before_mm": _r(v["dist_mil"] * MIL2MM, 2),
+                                                         "dist_after_mm": _r(d_after * MIL2MM, 2)}))
+            elif t == "orient":
+                ref = v["refs"][0]
+                comp = b.comps[ref]
+                region, sev = comp.bbox, 0.6
+                if ref in moved:
+                    also = moved[ref]
+                elif _movable(b, ref):
+                    rot = min(v["allowed"], key=lambda a: min(abs(a - comp.rot) % 360, 360 - abs(a - comp.rot) % 360))
+                    tc = transformed(comp, comp.x, comp.y, rot)
+                    if not legal(b, tc)[0]:
+                        tc, _ = find_legal_near(b, comp, comp.x, comp.y, [rot], step=10.0, radius=80.0)
+                    if tc is not None:
+                        mv = [{"ref": ref, "x": tc.x, "y": tc.y, "rot": tc.rot}]
+                        sugg.append(self._move_dict(tc, f"satisfy {c['id']}: rotate to an allowed angle ({rot:g}°)",
+                                                    self._ev(mv), {"constraint": c["id"]}))
+            else:
+                region = v["rect"]
+                sev = min(1.0, 0.4 + amt / 200.0)
+                for ref in v["refs"][:3]:
+                    if ref in moved:
+                        also = also or moved[ref]
+                        continue
+                    tc = self._push_out(b.comps[ref], v["rect"])
+                    if tc is None:
+                        continue
+                    mv = [{"ref": ref, "x": tc.x, "y": tc.y, "rot": tc.rot}]
+                    sugg.append(self._move_dict(tc, f"satisfy {c['id']}: move out of the {t.replace('_', ' ')}",
+                                                self._ev(mv), {"constraint": c["id"]}))
+            det = {"constraint": c["id"], "type": t, "amount_mil": amt, "problems": [v["detail"]]}
+            for k in ("dist_mil", "rot", "allowed", "parts", "fixed_inside"):
+                if k in v:
+                    det[k] = v[k]
+            if c.get("why"):
+                det["rule_why"] = c["why"]
+            if also is not None:
+                det["_also"] = also  # resolved to the issue id that already suggests moving the part
+            self.add("constraint", sev, region=_rect(region), nets=[], detail=det, suggestions=sugg,
+                     blame=[{"ref": r, "score": round(1 / len(v["refs"]), 3), "fixed": b.comps[r].fixed,
+                             "why": v["detail"]} for r in v["refs"]])
+        return {"violations": len(vs), "penalty_mil": _r(sum(v["amount_mil"] for v in vs))}
 
     def rule(self, **kw):
         """Proposed persistent rule, linked to the issue added last."""
@@ -313,11 +447,15 @@ class Analyzer:
         metrics["semantic"].update(self._issues_crystals())
         metrics["semantic"].update(self._issues_diffpairs())
         self._t("semantic", t)
+        t = time.time()
+        cstat = self._issues_constraints()
+        self._t("constraints", t)
 
         self.issues.sort(key=lambda i: -i["severity"])
         counters = Counter()
         prefix = {"unrouted": "UR", "dangling_copper": "DC", "congestion": "CG", "crossing": "XB", "pin_escape": "PE",
-                  "decap_loop": "DL", "crystal": "XT", "diffpair": "DP", "detour": "DT", "plane_net_traces": "PT"}
+                  "decap_loop": "DL", "crystal": "XT", "diffpair": "DP", "detour": "DT", "plane_net_traces": "PT",
+                  "constraint": "CN"}
         for i in self.issues:
             p = prefix.get(i["kind"], "IS")
             counters[p] += 1
@@ -325,6 +463,21 @@ class Analyzer:
         for r in self.rules:
             iss = r.pop("_issue", None)
             r["issue"] = iss["id"] if iss else None
+        for i in self.issues:
+            if "_also" in i.get("detail", {}):
+                i["detail"]["see_issue"] = i["detail"].pop("_also")["id"]
+        for x in self.rejected:
+            if "_issue" in x:
+                x["issue"] = x.pop("_issue")["id"]
+        # a rule that is already an accepted constraint is not proposed again; the rest get ids for `rules accept`
+        proposed, accepted = [], []
+        for r in self.rules:
+            dup = cons.duplicate_of(r, self.constraints) if self.constraints else None
+            if dup is not None:
+                accepted.append({"type": r["type"], "issue": r["issue"], "constraint": dup["id"]})
+            else:
+                proposed.append({"id": f"R{len(proposed) + 1}", **r})
+        self.rules = proposed
         t = time.time()
         moves, bundle = self._suggested_moves()
         self._t("bundle", t)
@@ -340,6 +493,12 @@ class Analyzer:
             "metrics": metrics,
             "issues": self.issues,
             "rules_proposed": self.rules,
+            "rules_already_accepted": accepted,
+            "constraints": {"accepted": len(self.constraints),
+                            "placement": len(self.cidx.constraints) if self.cidx else 0,
+                            "routing_rules": cons.routing_rules(self.constraints), **cstat,
+                            "warnings": self.cwarn},
+            "rejected_by_constraint": [{k: v for k, v in x.items() if not k.startswith("_")} for x in self.rejected],
             "suggested_moves": moves,
             "bundle": bundle,
             "_maps": {"rudy": rudy, "routed": routed_util, "global": gr_util, "grid": self.grid},
@@ -377,6 +536,8 @@ class Analyzer:
             sc += 2.0
         if kind == "pin_escape":
             sc += 0.5 * m["severity"]
+        if s.get("constraint"):  # fixes an accepted constraint
+            sc += 2.0
         return sc
 
     def _suggested_moves(self):
@@ -457,6 +618,8 @@ class Analyzer:
                 bad = {r: legal(trial, trial.comps[r])[1] for r in new_pose if not legal(trial, trial.comps[r])[0]}
                 if bad:
                     reason = f"collides with other bundle moves: {bad}"
+                elif (veto := self._bundle_veto(u, trial, new_pose)):
+                    reason = veto
                 else:
                     for c in chosen:
                         if c["ref"] in upd:
@@ -734,8 +897,10 @@ class Analyzer:
                              "pressure": _r(e["pressure"], 2), "related_parts": e["related"]},
                      suggestions=sugg)
             if e["unrelated"]:
+                o = self.b.comps[e["ref"]]
                 self.rule(**{"type": "keepout", "rect": _rect(band), "except_nets_of": f"{e['ref']}:{e['side']}",
-                                   "why": f"keep {e['ref']} {e['side']} pin-escape band free of unrelated parts"})
+                             "anchor": [round(o.x, 1), round(o.y, 1), round(o.rot, 1)],  # the band follows the part
+                             "why": f"keep {e['ref']} {e['side']} pin-escape band free of unrelated parts"})
 
     # ------------------------------------------------------------------ semantic
     def _issues_decaps(self, graph):
@@ -981,6 +1146,10 @@ class Analyzer:
             self.rule(**{"type": "diff_pair", "p": r["p"], "n": r["n"], "same_layer": True,
                                "max_skew_mm": r["max_skew_mm"], "why": "; ".join(problems)})
         return {"diff_pairs": len(res), "diff_worst_skew_mm": _r(worst, 2)}
+
+
+def _union_rect(rects):
+    return (min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects))
 
 
 def _overlap_frac(a, b):

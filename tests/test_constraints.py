@@ -10,6 +10,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from free_router import constraints as cons  # noqa: E402
+from free_router.analyze import Analyzer, analyze  # noqa: E402
+from free_router.report import summary_md, to_json  # noqa: E402
 from free_router.model import Board, Comp, Pad  # noqa: E402
 from free_router.placement import transformed, with_moves  # noqa: E402
 
@@ -189,6 +191,93 @@ class Checks(unittest.TestCase):
         bad = self.idx.worsened(self.b, mv, ["R1"])
         self.assertEqual([c["id"] for c, _, _ in bad], ["K4"])
         self.assertEqual(self.idx.worsened(self.b, with_moves(self.b, [{"ref": "R1", "rot": 90}]), ["R1"]), [])
+
+
+def twisted():
+    """U1 (fixed) and U2 with a reversed 4-net bus: rotating U2 by 180° untwists it."""
+    nets = [f"N{i}" for i in range(4)]
+    a = comp("U1", -400, 0, [(i + 1, n, 0, 150 - i * 100) for i, n in enumerate(nets)] +
+             [(i + 5, f"X{i}", -40, 150 - i * 100) for i in range(4)], fp="SOIC", size=(80, 400), fixed=True)
+    b = comp("U2", 400, 0, [(i + 1, n, 0, -150 + i * 100) for i, n in enumerate(nets)] +
+             [(i + 5, f"Y{i}", 40, -150 + i * 100) for i in range(4)], fp="SOIC", size=(80, 400))
+    return board([a, b])
+
+
+def run(b, constraints=None, **cfg):
+    if constraints is not None:
+        b.source["spec"] = {**b.source.get("spec", {}), "constraints": constraints}
+    return to_json(analyze(b, cfg or None))
+
+
+class AnalyzerConstraints(unittest.TestCase):
+    def test_rules_get_ids_and_accepted_ones_are_not_proposed_again(self):
+        rep = run(twisted())
+        self.assertEqual([(r["id"], r["type"], r["ref"]) for r in rep["rules_proposed"]], [("R1", "orient", "U2")])
+        rule = {k: v for k, v in rep["rules_proposed"][0].items() if k not in ("id", "issue")}
+        rep2 = run(twisted(), [rule])
+        self.assertEqual(rep2["rules_proposed"], [])
+        self.assertEqual(rep2["rules_already_accepted"], [{"type": "orient", "issue": "XB1", "constraint": "c1"}])
+        # the accepted rule is violated until U2 is rotated: a constraint issue that points at the crossing fix
+        cn = [i for i in rep2["issues"] if i["kind"] == "constraint"]
+        self.assertEqual(len(cn), 1)
+        self.assertEqual((cn[0]["id"], cn[0]["key"], cn[0]["detail"]["see_issue"]), ("CN1", "constraint:c1", "XB1"))
+        self.assertIn("Accepted constraints (1): 1 violated", summary_md(rep2))
+
+    def test_suggestion_that_would_violate_a_constraint_is_rejected(self):
+        rep = run(twisted(), [{"type": "orient", "ref": "U2", "allowed": [0], "id": "K1"}])
+        xb = [i for i in rep["issues"] if i["kind"] == "crossing"][0]
+        self.assertEqual(xb["suggestions"], [])
+        self.assertEqual(rep["bundle"]["moves"], [])
+        rj = rep["rejected_by_constraint"]
+        self.assertEqual([(x["issue"], x["ref"], x["to"]["rot"]) for x in rj], [("XB1", "U2", 180.0)])
+        self.assertEqual(rj[0]["violates"][0]["constraint"], "K1")
+        self.assertEqual(rep["constraints"]["violations"], 0)
+
+    def test_decap_move_into_a_keepout_is_rejected(self):
+        pins = [(1, "+3V3", -100, 60), (2, "GND", -100, 20), (3, "SIG", -100, -20), (4, "SIG2", -100, -60),
+                (5, "A", 100, 60), (6, "B", 100, 20), (7, "C", 100, -20), (8, "D", 100, -60)]
+        ic = comp("U1", 0, 0, pins, fp="SOIC", size=(160, 200), fixed=True)
+        cap = comp("C1", 600, 600, [(1, "+3V3", -30, 0), (2, "GND", 30, 0)], fp="C0603", size=(90, 50))
+        free = run(board([ic, cap]))
+        mv = [s for i in free["issues"] if i["kind"] == "decap_loop" for s in i["suggestions"]]
+        self.assertEqual(len(mv), 1)
+        ko = {"type": "keepout", "rect": [-400, -300, -105, 300], "id": "K1"}
+        to = {"ref": "C1", "x": mv[0]["x"], "y": mv[0]["y"], "rot": mv[0]["rot"]}
+        self.assertTrue(cons.check(with_moves(board([ic, cap]), [to]), cons.load([ko])))  # the target is inside
+        rep = run(board([ic, cap]), [ko])
+        dl = [i for i in rep["issues"] if i["kind"] == "decap_loop"][0]
+        self.assertFalse([s for s in dl["suggestions"] if s.get("action") in ("move", "move_rotate")])
+        self.assertEqual([(x["ref"], x["violates"][0]["constraint"]) for x in rep["rejected_by_constraint"]],
+                         [("C1", "K1")])
+
+    def test_constraint_issues_offer_fixes(self):
+        b = small()
+        rep = run(b, [{"type": "orient", "ref": "R1", "allowed": [90], "id": "K3"},
+                      {"type": "near", "ref": "R2", "pin": "U1.4", "max_mil": 60.0, "id": "K7"},
+                      {"type": "keepout", "rect": [-300, 200, -50, 400], "id": "K8"}])
+        cn = {i["detail"]["constraint"]: i for i in rep["issues"] if i["kind"] == "constraint"}
+        self.assertEqual(sorted(cn), ["K3", "K7", "K8"])
+        s = cn["K3"]["suggestions"][0]
+        self.assertEqual((s["action"], s["ref"], s["rot"], s["constraint"]), ("move_rotate", "R1", 90.0, "K3"))
+        s = cn["K7"]["suggestions"][0]
+        self.assertEqual((s["ref"], s["near_pin"]), ("R2", "U1.4"))
+        self.assertLess(s["dist_after_mm"], s["dist_before_mm"])
+        s = cn["K8"]["suggestions"][0]
+        out = with_moves(b, [{"ref": "R1", "x": s["x"], "y": s["y"], "rot": s["rot"]}])
+        self.assertNotIn("K8", {v["constraint"]["id"] for v in cons.check(out, cons.load(b))})
+        self.assertGreater(rep["constraints"]["penalty_mil"], 0)
+
+    def test_bundle_veto_checks_moves_together(self):
+        b = small()
+        b.source["spec"] = {"constraints": [{"type": "near", "ref": "R1", "pin": "R2.*", "max_mil": 400, "id": "K9"}]}
+        an = Analyzer(b)
+        wm = with_moves
+        pose = {"R1": {"x": -170, "y": 500, "rot": 0}, "R2": {"x": -170, "y": -300, "rot": 0}}
+        unit = [{"issue": "XX1", "ref": "R2", "to": pose["R2"], "why": "test"}]
+        trial = wm(b, [{"ref": r, **t} for r, t in pose.items()])
+        self.assertIn("K9", an._bundle_veto(unit, trial, pose))
+        self.assertEqual(an.rejected[0]["ref"], "R2")
+        self.assertIsNone(an._bundle_veto(unit, wm(b, [{"ref": "R2", "x": -170, "y": 0}]), {"R2": {}}))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ LAYER_RGB = {"Top": (220, 60, 50), "Bottom": (60, 110, 230), "Inner1": (70, 180,
 KIND_RGB = {"unrouted": (255, 0, 255), "dangling_copper": (255, 120, 255), "congestion": (255, 70, 70),
             "crossing": (255, 220, 0), "pin_escape": (0, 220, 255), "decap_loop": (120, 255, 120),
             "crystal": (255, 160, 0), "diffpair": (200, 120, 255), "detour": (255, 255, 255),
-            "plane_net_traces": (255, 130, 130)}
+            "plane_net_traces": (255, 130, 130), "constraint": (255, 90, 0)}
 
 
 def _heat_rgb(u: float):

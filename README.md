@@ -337,6 +337,33 @@ free-router score --work <pcb_work> --ses work/route_s2.ses --router-log work/ro
   - `scoring.default_preferred_direction_trace_cost`、`scoring.default_undesired_direction_trace_cost`。
 - `--planes` 临时覆盖各板的 `dsn_planes`，`--optimize` 打开优化器（很慢）。
 
+### 关键网络先布（--critical-first）
+
+```powershell
+free-router bench run --critical-first --baseline runs/bench-a --out runs/bench-c
+free-router bench sweep --critical-first --grid autorouter.item_order_seed=1,2,3,4 --out runs/sweep-c
+```
+
+Freerouting 能认出差分对，但不按差分对布线。这个选项用 Freerouting 自己分两步布，不另写布线器：
+
+1. **第 1 步：只布关键网络。**
+   - 关键网络：两端各一个焊盘的差分对，加上 floorplan 的 `critical_nets`。
+   - 焊盘离关键焊盘 150 mil 以内的网络也一起布（平面网络只带这些焊盘）。不带它们时，最短的关键走线会把旁边引脚的出线堵死。
+   - 其余网络从 DSN 的 `(network)` 里删掉。焊盘还在，仍然是障碍。
+   - 试 9 种布法：布线顺序种子、先布 P 再布 N（或反过来）、过孔代价 200、方向代价 2.5、只用一个信号层。
+   - 按差分对指标挑最好的一次：长度差超出预算、P/N 过孔差、耦合比例，再加上过孔数和线长。只留关键网络的走线。
+2. **第 2 步：锁定后布其余网络。**
+   - 选中的走线和过孔以 `(type protect)` 写进完整 DSN 的 `(wiring)`。Freerouting 不会拆、也不会删它们。
+   - 其余网络照常布，参数和不加选项时一样。
+
+- 布完检查锁定的铜皮是否原样保留，结果在 `results.json` 每块板的 `critical.intact`。
+- 第 2 步留下未布通或新增违规时，自动去掉锁定重布一次（`critical.fallback`），门槛不会因此变差。
+- `--critical-first all`：多点总线（CAN 等）也算关键网络。实测锁这么多线会堵住别的网络，大多回退成普通布线，不推荐。
+- `summary.md` 多一节「关键网络先布」：选中的布法、锁定了多少走线和过孔、是否原样保留。
+- 每块板的第 1 步最多同时跑 2 个 Freerouting。每次布线比不加选项多 20–40 s。
+- 函数是 `free_router/critical.py` 的 `route_critical_first()`，优化器的精评和 MCP 以后可以直接调用。
+- 效果见 [roadmap 第 3 步](docs/roadmap.md#第-3-步先布关键网络2026-12-08)：差分对一项变好，布线分略差，合计在噪声附近。默认不开。
+
 指标：
 
 - **门槛**：未布通为 0，且没有新增间距违规。未布通取布线器报告和 free-router 连通性分析中较大的一个。

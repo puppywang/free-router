@@ -111,7 +111,7 @@ def cmd_bench(a) -> int:
             out = a.out or os.path.join("runs", "calib-" + time.strftime("%Y%m%d-%H%M%S"))
             print(f"calib -> {out}", flush=True)
             doc = calib.run(cfg, out, only, a.seeds, a.jobs, _kv(a.set) or None, a.variant_seed,
-                            lambda s: print("  " + s, flush=True))
+                            lambda s: print("  " + s, flush=True), a.plan)
         md = calib.summary_md(doc)
         with open(os.path.join(out, "calib.md"), "w", encoding="utf-8") as f:
             f.write(md)
@@ -273,6 +273,8 @@ def main(argv=None) -> int:
     p.add_argument("--only", nargs="+", help="case names")
     p.add_argument("--seeds", type=int, default=4, help="routing-order seeds per variant (results are averaged)")
     p.add_argument("--variant-seed", type=int, default=0, help="seed of the random placement variants")
+    p.add_argument("--plan", choices=("default", "squeeze"), default="default",
+                   help="variant family: default = suggested bundle, jitter, swaps; squeeze = pull the parts together")
     p.add_argument("--set", action="append", metavar="KEY=VALUE", help="extra Freerouting router setting")
     p.add_argument("--jobs", type=int, default=8, help="routes in parallel")
     p.add_argument("--out")

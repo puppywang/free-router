@@ -322,10 +322,23 @@ def run_case(cfg, case, out_dir, opts, exe) -> dict:
             if os.path.exists(p):
                 os.remove(p)
         res["prep"] = prepare_dsn(cfg, fixture, dsn, planes)
-        args = router_args(exe, dsn, ses, passes, timeout_s, opts.get("optimize", False), params)
         res["settings"] = {"planes": planes or "(floorplan)", "passes": passes, "timeout_s": timeout_s,
                            "optimize": bool(opts.get("optimize")), "params": params}
-        res["router"] = run_router(args, os.path.join(d, "router.log"), timeout_s)
+        if opts.get("critical_first"):  # route the critical nets alone, lock them, then the rest
+            from . import critical
+            res["settings"]["critical_first"] = opts["critical_first"]
+            files = {"board": os.path.join(fixture, "board.json"), "floorplan": os.path.join(fixture, "floorplan.json")}
+            if os.path.isfile(os.path.join(fixture, "sch.json")):
+                files["sch"] = os.path.join(fixture, "sch.json")
+            with open(files["floorplan"], encoding="utf-8") as f:
+                spec = json.load(f)
+            cf = critical.route_critical_first(exe, dsn, ses, os.path.join(d, "router.log"), files, passes, timeout_s,
+                                               params, pairs=opts["critical_first"], optimize=opts.get("optimize", False),
+                                               jobs=opts.get("critical_jobs", 2), floorplan=spec)
+            res["router"], res["critical"] = cf["router"], cf["critical"]
+        else:
+            args = router_args(exe, dsn, ses, passes, timeout_s, opts.get("optimize", False), params)
+            res["router"] = run_router(args, os.path.join(d, "router.log"), timeout_s)
         if not os.path.isfile(ses):
             raise RuntimeError(f"router wrote no session (exit {res['router']['exit']}), see {os.path.join(d, 'router.log')}")
         res["metrics"] = session_metrics(fixture, ses, dsn)
@@ -439,6 +452,7 @@ def summary_md(doc: dict, baseline: dict | None = None) -> str:
         for n, p in pairs:
             lines.append(f"| {n} | {p['p']} / {p['n']} | {p['skew_mm']}（{p['budget_mm']}） | {p['vias_p']} / {p['vias_n']} | {p['coupling']:.0%} |")
     lines += si_md(doc, base)
+    lines += critical_md(doc["cases"])
     return "\n".join(lines) + "\n"
 
 
@@ -469,6 +483,25 @@ def si_md(doc: dict, base: dict) -> list:
         out.append(f"| {r['name']} | " + " | ".join(cells) + " |")
     out += ["", "关键网络：差分对、时钟、USB 等高速网络。换层缺回流：关键网络过孔两侧的参考平面不同，附近又没有回流过孔"
             "或缝合电容。规则见 README「信号完整性检查」。"]
+    return out
+
+
+def critical_md(cases: list) -> list:
+    """Section on the critical-first runs (bench run --critical-first), empty otherwise."""
+    rows = [r for r in cases if r.get("critical")]
+    if not rows:
+        return []
+    out = ["", "## 关键网络先布", "",
+           "先只布关键网络（差分对），多种试法里挑最好的一次，锁定（`protect`）后再布其余网络。", "",
+           "| 板 | 关键网络 | 选中的试法 | 第 1 步代价 | 锁定走线 / 过孔 | 布完后原样保留 | 第 1 步耗时 s | 备注 |",
+           "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        c = r["critical"]
+        lk = c.get("locked") or {}
+        kept = "—" if "intact" not in c else ("是" if c["intact"] else "**否**：" + "；".join(c.get("problems", [])[:3]))
+        out.append(f"| {r['name']} | {'、'.join(c.get('pairs') or c.get('nets') or []) or '—'} | {c.get('chosen') or '—'} | "
+                   f"{(c.get('stage1') or {}).get('cost', '—')} | {lk.get('wires', 0)} / {lk.get('vias', 0)} | {kept} | "
+                   f"{c.get('stage1_seconds')} | {c.get('fallback') or ''} |")
     return out
 
 

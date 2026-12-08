@@ -58,7 +58,9 @@ OPTS = {
     "prune_eps": 0.3,       # keep a moved part at its original pose if that costs at most this much
     "finalists": 2,         # candidates of each search kind (free / limited) routed with Freerouting
     "max_moves": 8,         # move limit of the limited chains (0: no limited chains)
-    "min_gain": 3.0,        # a search candidate is routed only if its estimate beats the base by this much
+    "min_gain": 3.0,
+    "ovf_rel": 0.25,        # congestion risk: first-pass global overflow above base by > max(ovf_abs, ovf_rel * base)
+    "ovf_abs": 5.0,        # a search candidate is routed only if its estimate beats the base by this much
     "seeds": 4,             # routing-order seeds per routed layout
     "tie": 5.0,             # routed-score differences below this are noise (step 2a)
     "jobs": 8,              # parallel Freerouting runs
@@ -693,14 +695,21 @@ def run(cfg: dict, files: dict, out_dir: str, opts: dict | None = None, case: di
         c["d_est"] = round((e["est_score"] or 0) - (ests[0]["est_score"] or 0), 1)
         # what the search optimised: the estimate plus the accepted-constraint violation
         c["d_screen"] = round(c["d_est"] + w * ((c.get("constraint_mil") or 0) - (base_row.get("constraint_mil") or 0)), 1)
+        # route_cost cannot see congestion (squeezing shortens the wire); first-pass global-route overflow can, but
+        # only relative to the same board (the failure level differed between RC4 and H723), so: compared to base
+        ovf0, ovf = ests[0].get("gr_overflow_first"), e.get("gr_overflow_first")
+        if ovf0 is not None and ovf is not None and ovf - ovf0 > max(o["ovf_abs"], o["ovf_rel"] * ovf0):
+            c["congestion_risk"] = round(ovf - ovf0, 1)
     cands.sort(key=lambda c: c["d_screen"])
     # differences the estimate cannot resolve are not worth a minute of routing per seed (step 2a)
     finalists = []
     for src in ("search", "search-small"):
-        finalists += [c for c in cands if c["source"] == src and c["d_screen"] <= -o["min_gain"]][: o["finalists"]]
+        finalists += [c for c in cands if c["source"] == src and c["d_screen"] <= -o["min_gain"]
+                      and "congestion_risk" not in c][: o["finalists"]]
     finalists += [c for c in cands if not c["source"].startswith("search")]  # the bundle is always verified
     for c in cands:
         say(f"  {c['id']}: {len(c['moves'])} moves, est {c['estimate']['est_score']} ({c['d_est']:+})"
+            + (f" congestion risk (+{c['congestion_risk']} first-pass overflow)" if "congestion_risk" in c else "")
             + (" -> verify" if c in finalists else ""))
 
     # 3. verify
@@ -828,7 +837,8 @@ def summary_md(doc: dict) -> str:
               f"| base | 原布局 | 0 | {_f(doc['base']['estimate']['est_score'])} | — |"
               + (f" {_f(doc['base']['constraint_mil'])} | — |" if con else "")]
         for c in doc["candidates"]:
-            L.append(f"| {c['id']} | {c['source']} | {len(c['moves'])} | {_f(c['estimate']['est_score'])} | {c['d_est']:+.1f} |"
+            risk = f"（拥塞风险：首轮溢出 +{c['congestion_risk']}）" if "congestion_risk" in c else ""
+            L.append(f"| {c['id']}{risk} | {c['source']} | {len(c['moves'])} | {_f(c['estimate']['est_score'])} | {c['d_est']:+.1f} |"
                      + (f" {_f(c.get('constraint_mil'))} | {c.get('d_screen', 0):+.1f} |" if con else ""))
         L.append("")
     con = doc["base"].get("constraint_mil") is not None

@@ -413,12 +413,12 @@ def cmd_optimize(a) -> int:
             sets[os.path.splitext(os.path.basename(p))[0]] = mv
         out = a.out or os.path.join("runs", "verify-" + time.strftime("%Y%m%d-%H%M%S"))
         print(f"verify -> {out}", flush=True)
-        doc = optimize.verify(cfg, files, sets, out, a.seeds, a.jobs, a.tie, case, _kv(a.set) or None, say)
+        doc = optimize.verify(cfg, files, sets, out, a.seeds, a.jobs, a.tie, case, _kv(a.set) or None, say, a.history)
     else:
         opts = {"iters": a.iters, "chains": a.chains, "finalists": a.finalists, "min_gain": a.min_gain,
                 "max_moves": a.max_moves, "seeds": a.seeds, "jobs": a.jobs, "tie": a.tie,
                 "with_bundle": not a.no_bundle, "move_connectors": a.move_connectors,
-                "move_ui": a.move_ui, "lock": a.lock or []}
+                "move_ui": a.move_ui, "history": a.history, "lock": a.lock or []}
         out = a.out or os.path.join("runs", "optimize-" + time.strftime("%Y%m%d-%H%M%S"))
         print(f"optimize -> {out}", flush=True)
         doc = optimize.run(cfg, files, out, opts, case, _kv(a.set) or None, say)
@@ -572,6 +572,8 @@ def main(argv=None) -> int:
         p.add_argument("--tie", type=float, default=5.0, help="routed-score difference treated as noise")
         p.add_argument("--set", action="append", metavar="KEY=VALUE", help="extra Freerouting router setting")
         p.add_argument("--out")
+        p.add_argument("--history", help="tried-move history to append verdicts of small move sets to "
+                                         "(read by analyze --history)")
         if name == "verify":
             p.add_argument("--moves", nargs="+", required=True,
                            help="JSON move lists [{ref, x, y, rot}] (or {\"moves\": [...]}), one candidate per file")

@@ -35,6 +35,8 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import numpy as np
 
 from . import bench, calib
+from . import constraints as cons
+from . import history as hist
 from .analyze import DEFAULTS as AN_DEFAULTS, analyze
 from .congestion import Grid
 from .io_easyeda import find_inputs, load_board
@@ -51,6 +53,7 @@ OPTS = {
     "t1": 0.02,
     "w_mm": 0.05,           # proxy weights (score points per MST mm / per crossing), as in analyze.ROUTE_COST_WEIGHTS
     "w_cross": 0.3,
+    "w_constraint": 0.01,   # per mil of accepted-constraint violation (a term may never get worse; fixing pays)
     "prune_eps": 0.3,       # keep a moved part at its original pose if that costs at most this much
     "finalists": 2,         # candidates of each search kind (free / limited) routed with Freerouting
     "max_moves": 8,         # move limit of the limited chains (0: no limited chains)
@@ -272,8 +275,12 @@ class Search:
             c = board.comps[r]
             by_fp.setdefault((c.fp, c.side), []).append(r)
         self.swap_groups = [g for g in by_fp.values() if len(g) >= 2]
+        self.cwarn: list = []
+        cs = cons.load(board, self.cwarn)
+        self.cidx = cons.index(board, cs, self.cwarn) if cs else None
         self.pm = ProxyModel(board, self.grid)
-        self.cost = self._cost(self.pm.base)
+        self.pen = self.cidx.penalty(board) if self.cidx is not None else 0.0
+        self.cost = self._proxy_cost(self.pm.base) + self.o["w_constraint"] * self.pen
         # a move-limited chain: at most this many parts away from their original pose
         self.max_moved = self.o.get("max_moved")
         self.moved: set = set()
@@ -282,7 +289,7 @@ class Search:
         self.mix = {k: v / tot for k, v in self.mix.items()}
         self.stats = {k: [0, 0] for k in self.mix}  # kind -> [proposed, accepted]
 
-    def _cost(self, m) -> float:
+    def _proxy_cost(self, m) -> float:
         return self.o["w_mm"] * m["mst_mm"] + self.o["w_cross"] * m["crossings"]
 
     # ---- proposals ---------------------------------------------------------------------------
@@ -396,17 +403,25 @@ class Search:
             moved = (self.moved - {c.ref for c in comps}) | {c.ref for c in comps if self._is_moved(c)}
             if len(moved) > self.max_moved:
                 return False, None
+        # accepted constraints (floorplan "constraints"): no term may get worse, as in the analyser's filter
+        if self.cidx is not None and self.cidx.worsened(self.b, nb, [c.ref for c in comps]):
+            return False, None
         return True, nb
 
-    def delta(self, comps) -> float:
+    def delta(self, comps, nb) -> tuple:
+        """(cost change, proxy metrics after) of replacing comps; nb is the board after (from check)."""
         ev = self.pm.evaluate([{"ref": c.ref, "x": c.x, "y": c.y, "rot": c.rot} for c in comps])
-        return self._cost(ev["after"]) - self.cost, ev["after"]
+        d = self._proxy_cost(ev["after"]) - self._proxy_cost(self.pm.base)
+        if self.cidx is not None:
+            d += self.o["w_constraint"] * self.cidx.delta(self.b, nb, [c.ref for c in comps])
+        return d, ev["after"]
 
     def accept(self, nb, after):
         self.b = nb
         self.moved = {r for r, c in nb.comps.items() if r in self.mov_set and self._is_moved(c)}
         self.pm = ProxyModel(nb, self.grid)
-        self.cost = self._cost(self.pm.base)
+        self.pen = self.cidx.penalty(nb) if self.cidx is not None else 0.0
+        self.cost = self._proxy_cost(self.pm.base) + self.o["w_constraint"] * self.pen
 
     # ---- run ---------------------------------------------------------------------------------
     def run(self) -> dict:
@@ -424,7 +439,7 @@ class Search:
             ok, nb = self.check(comps)
             if not ok:
                 continue
-            d, after = self.delta(comps)
+            d, after = self.delta(comps, nb)
             if d <= 0 or self.rng.uniform() < math.exp(-d / temp):
                 self.accept(nb, after)
                 self.stats[kind][1] += 1
@@ -457,7 +472,7 @@ def prune(s: Search, eps: float, max_moves: int | None = None) -> dict:
             ok, nb = s.check([base.comps[r]])
             if not ok:
                 continue
-            d, after = s.delta([base.comps[r]])
+            d, after = s.delta([base.comps[r]], nb)
             trials.append((d, r, nb, after))
         if not trials:
             break
@@ -479,7 +494,7 @@ def _chain(args) -> dict:
     full = poses(s.b, board)
     res["best_moved"] = len(full)
     pr = prune(s, s.o["prune_eps"])
-    res.update({"seed": seed, "max_moved": max_moved, "cost": round(s.cost, 2), "moves": pr, "seconds": round(time.time() - t0, 1),
+    res.update({"constraint_mil": round(s.pen, 1), "seed": seed, "max_moved": max_moved, "cost": round(s.cost, 2), "moves": pr, "seconds": round(time.time() - t0, 1),
                 "guards": len(s.gs), "movable": len(s.movable)})
     return res
 
@@ -659,6 +674,7 @@ def run(cfg: dict, files: dict, out_dir: str, opts: dict | None = None, case: di
         dec["winner_small"] = min(better, key=lambda r: r["d_score_route"])["id"] if better else None
         dec["max_moves"] = o["max_moves"]
     doc.update({"base": base_row, "candidates": cands, "decision": dec, "seconds": round(time.time() - t0, 1)})
+    doc["history_recorded"] = record_history(o.get("history"), finalists, dec)
     for key, name in (("winner", "best_moves.json"), ("winner_small", "best_moves_small.json")):
         if dec.get(key):
             win = next(c for c in finalists if c["id"] == dec[key])
@@ -669,7 +685,7 @@ def run(cfg: dict, files: dict, out_dir: str, opts: dict | None = None, case: di
 
 
 def verify(cfg: dict, files: dict, move_sets: dict, out_dir: str, seeds: int = 4, jobs: int = 8, tie: float = 5.0,
-           case: dict | None = None, params: dict | None = None, progress=None) -> dict:
+           case: dict | None = None, params: dict | None = None, progress=None, history: str | None = None) -> dict:
     """Stage 3 only: route the base and each named move set ({name: [{"ref","x","y","rot"}]})."""
     say = progress or (lambda s: None)
     t0 = time.time()
@@ -694,8 +710,29 @@ def verify(cfg: dict, files: dict, move_sets: dict, out_dir: str, seeds: int = 4
                     "seeds": seeds, "tie": tie},
            "base": base_row, "candidates": cands, "decision": decide(base_row, cands, tie),
            "seconds": round(time.time() - t0, 1)}
+    doc["history_recorded"] = record_history(history, cands, doc["decision"])
     _save(out_dir, doc)
     return doc
+
+
+HISTORY_MAX_MOVES = 8  # a verdict on a re-placement says little about any single move in it: not recorded
+
+
+def record_history(path: str | None, cands: list, dec: dict) -> int:
+    """Append each routed small move set's verdict to the tried-move history (analyze --history reads it)."""
+    if not path:
+        return 0
+    rows = {r["id"]: r for r in dec["rows"]}
+    n = 0
+    for c in cands:
+        r = rows.get(c["id"])
+        if not r or r["verdict"] == "error" or not c["moves"] or len(c["moves"]) > HISTORY_MAX_MOVES:
+            continue
+        verdict = "worse" if r["verdict"] == "rejected" else r["verdict"]
+        hist.record(path, c["moves"], verdict, "verify", d_score_route=r["d_score_route"], d_score=r["d_score"],
+                    candidate=c["id"], reasons="; ".join(r.get("reasons") or []))
+        n += 1
+    return n
 
 
 def _save(out_dir, doc):

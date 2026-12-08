@@ -375,6 +375,8 @@ free-router verify --case rc4 --moves a.json b.json --out runs/verify-x         
   - 电感到它连接的 IC 脚；
   - 差分对两条腿上的串联元件之间。
 - 器件间距按 floorplan 的 `clearance`（与 MCP 的布局器一致）。
+- **已接受的约束**（floorplan 的 `constraints`，见「约束」）：任何一项都不许变差；违反的量按每 mil 0.01 分计入代价，修好约束的移动会被优先采纳。
+- `--history PATH`：把移动数不超过 8 的候选的精评结论（更好 / 更差 / 持平，否决按更差）追加到尝试历史，`analyze --history` 下一轮会据此降级或丢弃重复的建议。大范围重排不记录：它的结论说明不了其中任何一个移动。
 
 在 RC4 / H723 上的结果见 [docs/roadmap.md](docs/roadmap.md) 的「第 2b 步结果」。
 

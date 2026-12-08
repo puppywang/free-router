@@ -133,6 +133,40 @@ class Optimize(unittest.TestCase):
             self.assertEqual(optimize.locked_parts(b, {}), ["R1"])
             self.assertNotIn("R1", optimize.Search(b, {}, seed=0, gs=[]).movable)
 
+    def test_accepted_constraint_blocks_and_pays(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = optimize.load_fixture(_fixture(d))
+            # R2 may only sit at 90 deg: the untwisting rotation is not allowed any more
+            b.source["spec"]["constraints"] = [{"type": "orient", "ref": "R2", "allowed": [90]}]
+            s = optimize.Search(b, {}, seed=0, gs=[])
+            self.assertFalse(s.check([transformed(b.comps["R2"], 200, 0, 270)])[0])
+            # a near rule R3 -> R1.1 that is violated now: moving R3 closer pays beyond the proxy
+            b.source["spec"]["constraints"] = [{"type": "near", "ref": "R3", "pin": "R1.1", "max_mil": 100}]
+            s = optimize.Search(b, {}, seed=0, gs=[])
+            self.assertGreater(s.pen, 0)
+            closer = transformed(b.comps["R3"], -150, 120, 0)
+            ok, nb = s.check([closer])
+            self.assertTrue(ok)
+            d, _ = s.delta([closer], nb)
+            self.assertLess(d, 0)
+            farther = transformed(b.comps["R3"], 300, 200, 0)
+            self.assertFalse(s.check([farther])[0])  # the violation may not grow
+
+    def test_history_records_small_sets_only(self):
+        from free_router import history as hist
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "h.json")
+            mv = lambda n: [{"ref": f"R{i}", "x": i, "y": 0, "rot": 0} for i in range(n)]  # noqa: E731
+            cands = [{"id": "a", "moves": mv(2)}, {"id": "b", "moves": mv(20)}, {"id": "c", "moves": mv(1)}]
+            dec = {"rows": [{"id": "a", "verdict": "worse", "d_score_route": 9.0, "d_score": 9.0},
+                            {"id": "b", "verdict": "better", "d_score_route": -30.0, "d_score": -30.0},
+                            {"id": "c", "verdict": "rejected", "d_score_route": -9.0, "d_score": 20.0,
+                             "reasons": ["diff"]}]}
+            self.assertEqual(optimize.record_history(path, cands, dec), 2)
+            h = hist.load(path)
+            self.assertEqual([e["verdict"] for e in h["entries"]], ["worse", "worse"])
+            self.assertIsNotNone(hist.match(h, {"ref": "R1", "x": 1, "y": 0, "rot": 0}))
+
     def test_decide(self):
         def a(route, full=None, gate=1.0, pre=0):
             return {"actual": {"score_route": route, "score": full if full is not None else route, "gate_rate": gate,

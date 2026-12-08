@@ -242,6 +242,25 @@ class PlaneTraces(unittest.TestCase):
         self.assertEqual(pt[0]["suggestions"][0]["action"], "routing_setup")
         self.assertTrue(any(r["type"] == "plane_fanout" and r["net"] == "GND" for r in rep["rules_proposed"]))
 
+    def test_plane_net_with_only_fanout_stubs_and_zero_threshold(self):
+        # bench scores with plane_trace_min_mm = 0: a plane net that has only pad -> via stubs must not crash
+        a = comp("C1", -600, 0, [(1, "GND", 0, 0), (2, "S", 40, 0)])
+        c = comp("C2", 600, 0, [(1, "GND", 0, 0), (2, "S", -40, 0)])
+        segs = [Seg("GND", "Top", -600, 0, -600, -40, 8), Seg("S", "Top", -560, 0, 560, 0, 5)]
+        b = board([a, c], segs, planes={"GND": ["Bottom"]})
+        b.vias = [Via("GND", -600, -40)]
+        rep = analyze(b, {"plane_trace_min_mm": 0.0, "whatif": False})
+        self.assertFalse([i for i in rep["issues"] if i["kind"] == "plane_net_traces"])
+
+    def test_detour_ratio_of_a_very_short_net_is_bounded(self):
+        # two pads 10 mil apart joined by a 60 mil hop: ratio against 1 mm (40 mil), not against 10 mil
+        a = comp("R1", 0, 0, [(1, "S", 0, 0), (2, "", 0, 100)])
+        c = comp("R2", 10, 0, [(1, "S", 0, 0), (2, "", 0, -100)])
+        segs = [Seg("S", "Top", 0, 0, 0, 25, 5), Seg("S", "Top", 0, 25, 10, 25, 5), Seg("S", "Top", 10, 25, 10, 0, 5)]
+        rep = analyze(board([a, c], segs), {"whatif": False})
+        self.assertAlmostEqual(rep["metrics"]["routing"]["detour_p90"], 60 / 40, places=2)
+
+
 
 def ic(ref, x, y, nets, fixed=True):
     """8-pin IC, pins 1-4 on the west side, 5-8 on the east side."""

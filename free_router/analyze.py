@@ -25,6 +25,8 @@ from .whatif import ProxyModel, improves
 
 MIL2MM = 0.0254
 
+DETOUR_MIN_MST = 40.0  # mil
+
 DEFAULTS = {
     "cell": 50.0,             # grid cell, mil
     "plane_factor": 0.35,     # routing capacity of a plane layer relative to a free layer
@@ -488,7 +490,8 @@ class Analyzer:
             M = sum(e[2] for e in mst_edges([(p.x, p.y) for p in pads]))
             if M <= 1:
                 continue
-            r = {"net": net, "routed": L, "mst": M, "ratio": L / M, "extra_mm": (L - M) * MIL2MM}
+            # ratio against at least 1 mm: two pads of a net side by side would turn any short hop into a huge ratio
+            r = {"net": net, "routed": L, "mst": M, "ratio": L / max(M, DETOUR_MIN_MST), "extra_mm": (L - M) * MIL2MM}
             allr.append(r)
             if r["ratio"] >= self.cfg["detour_ratio"] and r["extra_mm"] >= self.cfg["detour_min_mm"]:
                 bad.append(r)
@@ -530,7 +533,7 @@ class Analyzer:
             d["segs"].append(s)
         for net, d in sorted(per.items(), key=lambda kv: -sum(kv[1]["long"].values())):
             mm = sum(d["long"].values()) * MIL2MM
-            if mm < self.cfg["plane_trace_min_mm"]:
+            if mm < self.cfg["plane_trace_min_mm"] or not d["segs"]:
                 continue
             xs = [v for s in d["segs"] for v in (s.x1, s.x2)]
             ys = [v for s in d["segs"] for v in (s.y1, s.y2)]

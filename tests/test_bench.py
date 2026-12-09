@@ -128,8 +128,12 @@ class Bench(unittest.TestCase):
             def fake_router(args, log_path, timeout_s):
                 _write(args[args.index("-do") + 1], SES)
                 _write(log_path, "incomplete connections: 0, clearance violations: 0")
-                return {"exit": 0, "killed": False, "seconds": 1.0, "timed_out": False, "incomplete": 0,
-                        "violations": 0, "pre_existing_violations": 0}
+                from free_router.route_evidence import attach_route_evidence
+                src, output = args[args.index("-de") + 1], args[args.index("-do") + 1]
+                return attach_route_evidence(
+                    {"exit": 0, "killed": False, "seconds": 1.0, "timed_out": False, "incomplete": 0,
+                     "total_violations": 0, "pre_existing_violations": 0, "input_dsn_file": src},
+                    src, output)
 
             out = os.path.join(d, "run1")
             with mock.patch.object(bench, "find_router", return_value="fr"), \

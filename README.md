@@ -399,6 +399,10 @@ FREE_ROUTER_NATIVE=0 free-router ...   # 临时禁用原生内核，走纯 Pytho
 2. 用 Freerouting 2.6 原生 CLI 布线。默认不开优化器，结果是确定的。
 3. 直接读 SES 做布后分析并打分。
 
+门槛同时检查连通、工厂最小线宽和布线器违规证据。输入已有违规时，使用绑定 DSN / SES SHA-256 的完整违规集合计算新增项，不用总数相减；缺失、损坏或与文件不匹配的证据会使门槛失败。兼容旧引擎时，仅接受原始输入、输出违规数均为零。详见 [布线证据契约](docs/routing-evidence.md)。
+
+只提供 SES、没有布线器日志时，`score` 仍输出独立的 `connectivity_gate`，但不会把连通结果当作完整 DRC 通过。当前验证使用 `--jobs 1`，每个 Freerouting 进程的 autorouter / optimizer 默认线程数也为 1。
+
 全程不需要编辑器。
 
 ```powershell

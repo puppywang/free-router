@@ -179,6 +179,12 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
         ys = [v for c in raw["comps"] for v in (c["bbox"]["minY"], c["bbox"]["maxY"])]
         outline = (min(xs) - 100, min(ys) - 100, max(xs) + 100, max(ys) + 100)
 
+    # Legacy snapshots may contain a placeholder DSN with neither boundary nor pins.
+    # Its SES still uses the lower-left origin; preserve that fallback in the recorded transform.
+    if (dsn and not dsn.get("boundary") and not dsn.get("pins")
+            and not ("dsn_offset_x" in spec and "dsn_offset_y" in spec)):
+        dsn_dx, dsn_dy = outline[0], outline[1]
+
     # ---- DSN pin geometry, matched to board.json pins by position ---------
     dsn_pins = []
     if dsn:

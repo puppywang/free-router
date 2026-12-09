@@ -205,7 +205,7 @@ def router_args(exe, dsn, ses, passes, timeout_s, optimize=False, params=None) -
     args = [*router_cmd(exe), "-de", dsn, "-do", ses,f"--router.autorouter.max_passes={passes}", f"--router.job_timeout={_hms(budget)}"]
     if not optimize:
         args.append("--router.optimizer.enabled=false")
-    args += ["--router.optimizer.max_threads=16", "--gui.enabled=false",
+    args += ["--router.optimizer.max_threads=1", "--gui.enabled=false",
              "--usage_and_diagnostic_data.disable_analytics=true", "--profile.allow_telemetry=false"]
     for k, v in sorted({**ROUTER_FIXED, **(params or {})}.items()):
         args.append(f"--router.{k}={v}")
@@ -227,6 +227,18 @@ def run_router(args, log_path, timeout_s) -> dict:
     env = {**os.environ, "FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS": "true",
            "FREEROUTING__USER_DATA_PATH": router_userdata()}
     kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    dsn = args[args.index("-de") + 1]
+    ses = args[args.index("-do") + 1]
+    input_sha_at_start = _sha(dsn)
+    artifacts = (ses, ses + ".violations.json")
+    for artifact in artifacts:
+        if (os.path.normcase(os.path.realpath(dsn)) == os.path.normcase(os.path.realpath(artifact))
+                or (os.path.exists(artifact) and os.path.samefile(dsn, artifact))):
+            raise ValueError("Router input must not alias an output artifact.")
+    # No caller may accidentally score a previous run when the new process writes no SES.
+    for artifact in artifacts:
+        if os.path.isfile(artifact):
+            os.remove(artifact)
     t0 = time.time()
     with open(log_path, "w", encoding="utf-8", errors="replace") as log:
         proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, **kw)
@@ -239,18 +251,27 @@ def run_router(args, log_path, timeout_s) -> dict:
     secs = time.time() - t0
     with open(log_path, encoding="utf-8", errors="replace") as f:
         txt = f.read()
-    return {"exit": proc.returncode, "killed": killed, "seconds": round(secs, 1),
-            # the router stops itself at its budget (timeout_s - 5) and writes its best result
-            "timed_out": killed or secs >= max(10, int(timeout_s) - 5) - 1, **parse_router_log(txt)}
+    from .route_evidence import attach_route_evidence
+    return attach_route_evidence(
+        {"exit": proc.returncode, "killed": killed, "seconds": round(secs, 1),
+         # the router stops itself at its budget (timeout_s - 5) and writes its best result
+         "timed_out": killed or secs >= max(10, int(timeout_s) - 5) - 1,
+         "input_dsn_file": os.path.abspath(dsn), "output_ses_file": os.path.abspath(ses),
+         "input_dsn_sha256_at_start": input_sha_at_start, **parse_router_log(txt)},
+        dsn, ses, expected_input_sha=input_sha_at_start)
 
 
 def parse_router_log(txt: str) -> dict:
-    """Final unrouted / clearance-violation counts from a Freerouting log; violations exclude pre-existing ones."""
-    pre = int((re.search(r"Board has (\d+) pre-existing clearance", txt) or [0, 0])[1])
-    m = (re.findall(r"incomplete connections: (\d+), clearance violations: (\d+)", txt)
-         or re.findall(r"\((\d+) unrouted and (\d+) violations\)", txt))
-    inc, vio = (int(m[-1][0]), int(m[-1][1])) if m else (None, None)
-    return {"incomplete": inc, "violations": None if vio is None else vio - pre, "pre_existing_violations": pre}
+    """Read raw counts; only artifact-bound set evidence can exclude pre-existing violations."""
+    pre_match = re.search(r"Board has (\d+) pre-existing clearance", txt)
+    pre = int(pre_match[1]) if pre_match else 0
+    m = re.findall(r"incomplete connections: (\d+), clearance violations: (\d+)"
+                   r"|\((\d+) unrouted and (\d+) violations\)", txt)
+    last = (m[-1][:2] if m[-1][0] else m[-1][2:]) if m else None
+    inc, vio = tuple(map(int, last)) if last else (None, None)
+    return {"incomplete": inc, "violations": vio if pre == 0 else None, "total_violations": vio,
+            "pre_existing_violations": pre, "pre_existing_reported": pre_match is not None,
+            "violation_count_delta": None if vio is None else vio - pre}
 
 
 # ---------------------------------------------------------------------------------------------- metrics
@@ -334,9 +355,16 @@ def score(router: dict, m: dict) -> dict:
                     + W["diff_uncoupled"] * (1 - p["coupling"]) * (p.get("speed", "hs") == "hs")
                     for p in m.get("diff_pairs", [])),
     }
-    gate = (unrouted == 0 and (router.get("violations") or 0) <= 0 and router.get("incomplete") is not None
+    evidence = router.get("clearance_evidence")
+    clearance_ok = (evidence.get("pass") is True if evidence is not None
+                    else router.get("pre_existing_violations", 0) == 0)
+    gate = (unrouted == 0 and router.get("violations") == 0 and router.get("incomplete") is not None
+            and clearance_ok and router.get("exit") in (None, 0) and not router.get("killed")
             and not m.get("thin_traces"))
-    return {"score": round(sum(parts.values()), 1), "parts": {k: round(v, 1) for k, v in parts.items()}, "gate": gate}
+    completion_verified = router.get("exit") == 0 and not router.get("killed")
+    return {"score": round(sum(parts.values()), 1), "parts": {k: round(v, 1) for k, v in parts.items()},
+            "gate": gate, "completion_verified": completion_verified,
+            "job_gate": gate and completion_verified}
 
 
 # ---------------------------------------------------------------------------------------------- run
@@ -394,10 +422,14 @@ def run_case(cfg, case, out_dir, opts, exe) -> dict:
         if not os.path.isfile(ses):
             raise RuntimeError(f"router wrote no session (exit {res['router']['exit']}), see {os.path.join(d, 'router.log')}")
         res["metrics"] = session_metrics(fixture, ses, dsn)
+        from .route_evidence import attach_route_evidence
+        res["router"] = attach_route_evidence(
+            res["router"], res["router"].get("input_dsn_file", dsn), ses)
         res.update(score(res["router"], res["metrics"]))
     except Exception as e:  # one broken case must not sink the run
         res["error"] = f"{type(e).__name__}: {e}"
         res["gate"] = False
+        res["job_gate"] = False
     with open(os.path.join(d, "result.json"), "w", encoding="utf-8") as f:
         json.dump(res, f, ensure_ascii=False, indent=2)
     return res

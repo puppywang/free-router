@@ -369,10 +369,13 @@ def cmd_score(a) -> int:
     if a.router_log:
         with open(a.router_log, encoding="utf-8", errors="replace") as fh:
             router = bench.parse_router_log(fh.read())
+    from .route_evidence import attach_route_evidence
+    router = attach_route_evidence(router, f["dsn"], a.ses)
     m = bench.metrics_for(f["board"], f["floorplan"], f["sch"], a.ses, f["dsn"])
+    router = attach_route_evidence(router, f["dsn"], a.ses)
     s = bench.score(router, m)
-    if a.router_log is None:  # no router report: gate on our own connectivity only
-        s["gate"] = (m.get("unrouted") or 0) == 0
+    # Connectivity can be reported without router evidence, but it cannot certify clearance.
+    s["connectivity_gate"] = m.get("unrouted") == 0 and not m.get("thin_traces")
     out = {"ses": a.ses, "router": router, "metrics": m, **s,
            "score_route": round(s["score"] - s["parts"]["diff"], 1), "weights": bench.WEIGHTS}
     print(json.dumps(out, ensure_ascii=False) if a.json else json.dumps(out, ensure_ascii=False, indent=2))

@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from free_router import bench, critical  # noqa: E402
 from free_router.dsn import _kid, _kids, parse_sexpr, read_dsn  # noqa: E402
+from free_router.route_evidence import attach_route_evidence  # noqa: E402
 
 DSN = """(PCB "t"
   (parser (string_quote ") (host_cad "x"))
@@ -206,8 +207,10 @@ class Stage1(unittest.TestCase):
                     ses = good if os.path.basename(src) == "only-TopLayer.dsn" else SES
                 with open(out, "w", encoding="utf-8") as f:
                     f.write(ses)
-                return {"exit": 0, "killed": False, "seconds": 0.5, "timed_out": False, "incomplete": 0,
-                        "violations": 0, "pre_existing_violations": 0}
+                return attach_route_evidence(
+                    {"exit": 0, "killed": False, "seconds": 0.5, "timed_out": False, "incomplete": 0,
+                     "total_violations": 0, "pre_existing_violations": 0, "input_dsn_file": src},
+                    src, out)
 
             pairs = [{"p": "USB_DP", "n": "USB_DM", "multidrop": False, "skew_mm": 0.0, "budget_mm": 1.0,
                       "vias_p": 0, "vias_n": 0, "coupling": 0.9}]
@@ -245,9 +248,12 @@ class BenchOption(unittest.TestCase):
                 main(["bench", "freeze", "--cases", cases])
 
             def fake_router(args, log_path, timeout_s):
-                tb._write(args[args.index("-do") + 1], tb.SES)
-                return {"exit": 0, "killed": False, "seconds": 1.0, "timed_out": False, "incomplete": 0,
-                        "violations": 0, "pre_existing_violations": 0}
+                src, out = args[args.index("-de") + 1], args[args.index("-do") + 1]
+                tb._write(out, tb.SES)
+                return attach_route_evidence(
+                    {"exit": 0, "killed": False, "seconds": 1.0, "timed_out": False, "incomplete": 0,
+                     "total_violations": 0, "pre_existing_violations": 0, "input_dsn_file": src},
+                    src, out)
 
             out = os.path.join(d, "run")
             with mock.patch.object(bench, "find_router", return_value="fr"),                     mock.patch.object(bench, "run_router", side_effect=fake_router) as rr:

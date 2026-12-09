@@ -25,6 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .dsn import _kid, _kids, parse_sexpr
+from .route_evidence import SCHEMA as CLEARANCE_SCHEMA, attach_route_evidence
 
 MIL2MM = 0.0254
 # stage 1 routes, besides the critical nets, every net with a pad this close to a critical pad (plane nets: only
@@ -404,6 +405,25 @@ def _pair_metrics(board_files: dict, ses: str, dsn: str, pairs: list) -> list:
     return out
 
 
+def _stage_result_passes(router):
+    """Only proved, completed routing may supply copper to another stage."""
+    evidence = router.get("clearance_evidence")
+    if (any(type(router.get(k)) is not int or router[k] != 0
+            for k in ("exit", "incomplete", "violations"))
+            or router.get("killed")
+            or not isinstance(evidence, dict) or evidence.get("pass") is not True
+            or evidence.get("newCount") != 0
+            or evidence.get("outputCount") != router.get("total_violations")):
+        return False
+    if evidence.get("schema") == CLEARANCE_SCHEMA:
+        return evidence.get("hashVerified") is True
+    # A real legacy run is admissible only through the shared absolute-zero proof.
+    return (evidence.get("schema") is None and evidence.get("hashVerified") is False
+            and evidence.get("policy") == "legacy-zero-total"
+            and evidence.get("baselineCount") == 0 and evidence.get("outputCount") == 0
+            and router.get("pre_existing_violations", 0) == 0)
+
+
 def _route_stage(exe, dsn_text, d, tag, passes, timeout_s, params):
     from . import bench
     dsn, ses = os.path.join(d, f"{tag}.dsn"), os.path.join(d, f"{tag}.ses")
@@ -415,6 +435,11 @@ def _route_stage(exe, dsn_text, d, tag, passes, timeout_s, params):
                          os.path.join(d, f"{tag}.log"), timeout_s)
     if not os.path.isfile(ses):
         raise RuntimeError(f"stage {tag}: router wrote no session (exit {r['exit']})")
+    # Recheck the exact stage files before reading any copper for later injection.
+    r = attach_route_evidence(r, dsn, ses)
+    if not _stage_result_passes(r):
+        error = (r.get("clearance_evidence") or {}).get("error") or "incomplete or abnormal routing process"
+        raise RuntimeError(f"stage {tag}: unverified routing cannot supply locked copper: {error}")
     with open(ses, encoding="utf-8", errors="replace") as f:
         return r, f.read(), dsn, ses
 
@@ -441,7 +466,7 @@ def run_try(exe, full_text, sel, t, d, board_files, passes, timeout_s, params, c
                 r["incomplete"] = (r.get("incomplete") or 0) + r1["incomplete"]
         else:
             r, ses_text, dsn, ses = _route_stage(exe, restrict(sel["nets"]), d, t["id"], passes, timeout_s, p)
-        res["router"] = {k: r.get(k) for k in ("incomplete", "violations", "seconds", "timed_out")}
+        res["router"] = r  # Keep exit status, raw counts and the bound evidence for candidate selection.
         res["copper"] = read_copper(ses_text, set(sel["nets"]))
         res["pairs"] = _pair_metrics(board_files, ses, dsn, sel["pairs"])
         res.update(try_cost(res["pairs"], sel["nets"], res["copper"], r))
@@ -496,10 +521,9 @@ def route_critical_first(exe, dsn_path: str, ses_path: str, log_path: str, board
         with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(ts)))) as ex:
             done = list(ex.map(lambda t: run_try(exe, full, sel, t, d, board_files, passes, budget, params, ctx), ts))
         info["tries"] = [{k: v for k, v in r.items() if k != "copper"} for r in done]
-        ok = [r for r in done if "error" not in r and (r["router"]["incomplete"] == 0)
-              and not (r["router"]["violations"] or 0) > 0]
+        ok = [r for r in done if "error" not in r and _stage_result_passes(r["router"])]
         if not ok:
-            info["fallback"] = "no stage-1 try routed every critical connection"
+            info["fallback"] = "no stage-1 try passed connectivity and clearance evidence gates"
         else:
             best = min(ok, key=lambda r: (r["cost"], r["id"]))
             info["chosen"] = best["id"]
@@ -520,16 +544,21 @@ def route_critical_first(exe, dsn_path: str, ses_path: str, log_path: str, board
             final = read_copper(f.read(), set(sel["nets"]))
         info.update(check_intact(locked, final))
         info["locked"] = {"wires": len(locked["wires"]), "vias": len(locked["vias"])}
-    if locked and fallback and (not os.path.isfile(ses_path) or router.get("incomplete") != 0
-                                or (router.get("violations") or 0) > 0):
+    if locked and fallback and (not os.path.isfile(ses_path) or not _stage_result_passes(router)):
         # the locked routes cost routability: keep the gate, route once more without them
-        info["fallback"] = (f"stage 2 left {router.get('incomplete')} unrouted / {router.get('violations')} "
-                            "violations: routed again without locks")
+        info["fallback"] = (f"stage 2 failed its routing/evidence gate: {router.get('incomplete')} unrouted / "
+                            f"{router.get('violations')} new violations / exit {router.get('exit')}; "
+                            "routed again without locks")
         info["stage2_failed"] = {k: router.get(k) for k in ("incomplete", "violations", "seconds")}
         info["intact"] = None
         os.replace(log_path, os.path.join(d, "stage2-failed.log"))
         if os.path.exists(ses_path):
             os.replace(ses_path, os.path.join(d, "stage2-failed.ses"))
+        failed_evidence = os.path.join(d, "stage2-failed.ses.violations.json")
+        if os.path.exists(ses_path + ".violations.json"):
+            os.replace(ses_path + ".violations.json", failed_evidence)
+        elif os.path.exists(failed_evidence):
+            os.remove(failed_evidence)  # Do not leave a prior attempt's proof beside this archive.
         router = bench.run_router(bench.router_args(exe, dsn_path, ses_path, passes, timeout_s, optimize, params),
                                   log_path, timeout_s)
         router["stage2_seconds"] = router["seconds"]

@@ -70,10 +70,11 @@ def find_inputs(work: str) -> dict:
 
 
 def read_sch(path: str) -> dict:
-    """Schematic snapshot -> {ref: {"value", "x", "y", "pins": {num: (x, y)}}}.
+    """Schematic snapshot -> {ref: {"value", "x", "y", "pins": {num: (x, y)}, optional "pageUuid"}}.
 
     Accepts the MCP `sch_get_components` list ([{designator, name, x, y, pins: [{num, x, y}]}]), a
     {"parts": {ref: {..., pins: [{num, dx, dy}]}}} geometry dump (pins relative to the part), or {ref: {...}}.
+    Keep each part's pageUuid when present; component and pin coordinates remain local to that page.
     """
     raw = _read_json(path)
     if isinstance(raw, dict) and isinstance(raw.get("result"), list):
@@ -103,6 +104,8 @@ def read_sch(path: str) -> dict:
             elif "dx" in p:
                 pins[num] = (x + float(p["dx"]), y + float(p.get("dy", 0)))
         out[ref] = {"value": str(it.get("value") or it.get("name") or ""), "x": x, "y": y, "pins": pins}
+        if it.get("pageUuid"):
+            out[ref]["pageUuid"] = it["pageUuid"]
     return out
 
 

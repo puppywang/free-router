@@ -60,10 +60,14 @@ def cap_farads(value: str):
     return v * _CAP_MULT[m.group(2).lower() if m.group(2) != "µ" else "µ"]
 
 
-def _sch_dist(board: Board, cap: Comp, ic_ref: str, net: str) -> float | None:
-    """Schematic distance from a cap to the nearest pin of ic_ref on net (or to the IC origin if pins unknown)."""
+def _sch_dist(board: Board, cap: Comp, ic_ref: str, net: str, *, page_aware: bool) -> float | None:
+    """Same-page distance to the nearest supply pin (or IC origin if pins are unknown)."""
     sc, si = board.sch.get(cap.ref), board.sch.get(ic_ref)
     if not sc or not si:
+        return None
+    # Page-local coordinates are comparable only with a known common page.
+    # Entirely legacy snapshots retain their existing single-page interpretation.
+    if page_aware and (not sc.get("pageUuid") or sc["pageUuid"] != si.get("pageUuid")):
         return None
     nums = [p.num for p in board.comps[ic_ref].pads if p.net == net]
     pts = [si["pins"][n] for n in nums if n in si["pins"]] or [(si["x"], si["y"])]
@@ -73,12 +77,14 @@ def _sch_dist(board: Board, cap: Comp, ic_ref: str, net: str) -> float | None:
 def decap_pairs(board: Board, owners: dict | None = None, ignore=()) -> list:
     """Assign every 2-pin cap between a power net and GND to an IC power pin.
 
-    Owner IC, in order of trust: `owners` override ({cap: "U3" | "U3.5"}), schematic proximity (the cap is drawn
-    next to the IC it serves), else the IC with the nearest same-net pin on the PCB. Within an owner, pins get one
-    cap each (nearest first) while pins remain. Returns [{cap, power_pad, gnd_pad, ic_pad, net, owner_source,
-    shared_pin, farads}].
+    Owner IC, in order of trust: `owners` override ({cap: "U3" | "U3.5"}), same-page schematic proximity,
+    else the IC with the nearest same-net pin on the PCB. A snapshot without any page IDs retains legacy
+    single-page behavior; an unknown page in a page-aware snapshot supplies no proximity evidence.
+    Within an owner, pins get one cap each (nearest first) while pins remain. Returns [{cap, power_pad,
+    gnd_pad, ic_pad, net, owner_source, shared_pin, farads}].
     """
     owners = owners or {}
+    page_aware = any(part.get("pageUuid") for part in board.sch.values())
     gnds = gnd_nets(board)
     pwr = power_nets(board)
     nets = board.nets()
@@ -108,7 +114,8 @@ def decap_pairs(board: Board, owners: dict | None = None, ignore=()) -> list:
                 owner, src = ref, "config"
                 pin = cand[0] if num else None
         if owner is None and board.sch:
-            ds = [(d, ic) for ic in ics for d in [_sch_dist(board, c, ic, pw.net)] if d is not None]
+            ds = [(d, ic) for ic in ics
+                  for d in [_sch_dist(board, c, ic, pw.net, page_aware=page_aware)] if d is not None]
             if ds:
                 owner, src = min(ds)[1], "schematic"
         if owner is None:

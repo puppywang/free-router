@@ -414,6 +414,86 @@ class TrialFeedback(unittest.TestCase):
             self.assertIn("U1", c)
 
 
+class SchematicPages(unittest.TestCase):
+    """Page-local coordinates must not invent cross-page decoupling ownership."""
+
+    def _board(self):
+        u1 = ic("U1", -400, 0, ["+3V3", "GND", "A", "B", "C", "D", "E", "F"])
+        u2 = ic("U2", 400, 0, ["+3V3", "GND", "G", "H", "I", "J", "K", "L"])
+        cap = comp("C1", -150, 300, [(1, "+3V3", -30, 0), (2, "GND", 30, 0)],
+                   fp="C0603", size=(90, 50))
+        b = board([u1, u2, cap])
+        b.sch = {"U1": {"value": "IC1", "x": 500, "y": 0, "pins": {"1": (490, 0)}},
+                 "U2": {"value": "IC2", "x": 0, "y": 0, "pins": {"1": (-10, 0)}},
+                 "C1": {"value": "100nF", "x": 520, "y": 30, "pins": {}}}
+        return b
+
+    def _owner(self, b, owners=None):
+        from free_router.semantic import decap_pairs
+        pairs = decap_pairs(b, owners=owners)
+        self.assertEqual(len(pairs), 1)
+        return pairs[0]["ic_pad"].comp, pairs[0]["ic_pad"].num, pairs[0]["owner_source"]
+
+    def test_mcp_page_ids_survive_loading_and_prevent_false_nearest_owner(self):
+        from free_router.io_easyeda import read_sch
+        rows = [
+            {"designator": "U1", "name": "IC1", "x": 500, "y": 0, "pageUuid": "control",
+             "pins": [{"num": "1", "x": 490, "y": 0}]},
+            {"designator": "U2", "name": "IC2", "x": 0, "y": 0, "pageUuid": "power",
+             "pins": [{"num": "1", "x": -10, "y": 0}]},
+            {"designator": "C1", "name": "100nF", "x": 520, "y": 30, "pageUuid": "power", "pins": []},
+        ]
+        snapshots = [rows, {"result": rows}, {"parts": rows},
+                     {"parts": {row["designator"]: row for row in rows}}]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sch.json")
+            for i, snapshot in enumerate(snapshots):
+                with self.subTest(format=i):
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(snapshot, f)
+                    b = self._board()
+                    b.sch = read_sch(path)
+                    for row in rows:
+                        part = b.sch[row["designator"]]
+                        self.assertEqual(part["pageUuid"], row["pageUuid"])
+                        self.assertEqual((part["x"], part["y"]), (row["x"], row["y"]))
+                    self.assertEqual(b.sch["U2"]["pins"]["1"], (-10.0, 0.0))
+                    # U1 is nearer on the PCB and by raw schematic coordinates,
+                    # but only U2 shares C1's actual schematic page.
+                    self.assertEqual(self._owner(b), ("U2", "1", "schematic"))
+
+    def test_absent_same_page_evidence_falls_back_to_pcb_with_provenance(self):
+        cases = [
+            {"C1": "isolated", "U1": "control", "U2": "power"},
+            {"C1": None, "U1": "control", "U2": "power"},
+            {"C1": "power", "U1": "control", "U2": None},
+            {"C1": None, "U1": None, "U2": "power"},
+        ]
+        for pages in cases:
+            with self.subTest(pages=pages):
+                b = self._board()
+                for ref, page in pages.items():
+                    if page is not None:
+                        b.sch[ref]["pageUuid"] = page
+                self.assertEqual(self._owner(b), ("U1", "1", "pcb"))
+
+    def test_legacy_single_page_keeps_schematic_owner(self):
+        b = self._board()
+        b.sch["C1"]["x"] = 20
+        # Legacy schematic proximity selects U2 even though the PCB favors U1.
+        self.assertEqual(self._owner(b), ("U2", "1", "schematic"))
+        for part in b.sch.values():
+            part["pageUuid"] = ""
+        self.assertEqual(self._owner(b), ("U2", "1", "schematic"))
+
+    def test_explicit_owner_can_cross_pages(self):
+        b = self._board()
+        for ref, page in {"C1": "power", "U1": "control", "U2": "power"}.items():
+            b.sch[ref]["pageUuid"] = page
+        self.assertEqual(self._owner(b), ("U2", "1", "schematic"))
+        self.assertEqual(self._owner(b, {"C1": "U1.1"}), ("U1", "1", "config"))
+
+
 class Performance(unittest.TestCase):
     """The fast paths must give exactly what the reference paths give."""
 

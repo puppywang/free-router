@@ -111,7 +111,16 @@ def read_dsn(text: str) -> dict:
 
     images = {}
     for img in _kids(lib, "image"):
-        images[img[1]] = [(p[1], p[2], float(p[-2]) * k, float(p[-1]) * k, p) for p in _kids(img, "pin")]
+        pins = []
+        for p in _kids(img, "pin"):
+            # Specctra permits (rotate ...) before the pin name or after x/y.
+            # Read scalar fields separately so both forms retain the pin id/net.
+            fields = [v for v in p if not isinstance(v, list)]
+            if len(fields) != 5:
+                raise ValueError(f"Invalid DSN pin fields in image {img[1]!r}: {fields!r}")
+            pins.append((fields[1], fields[2], float(fields[3]) * k,
+                         float(fields[4]) * k, p))
+        images[img[1]] = pins
 
     for comp in _kids(_kid(root, "placement") or [], "component"):
         img = comp[1]

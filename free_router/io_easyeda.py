@@ -194,8 +194,15 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
             if not bb:
                 continue
             w, h = bb[2] - bb[0], bb[3] - bb[1]
-            if round(p["rot"]) % 180 == 90:
+            angle = p["rot"] % 180
+            if abs(angle - 90.0) < 1e-9:
                 w, h = h, w
+            elif min(abs(angle), abs(angle - 180.0)) >= 1e-9:
+                # Pad currently stores an axis-aligned box. Enclose arbitrary
+                # rotations instead of silently retaining the unrotated size.
+                a = math.radians(angle)
+                ca, sa = abs(math.cos(a)), abs(math.sin(a))
+                w, h = ca * w + sa * h, sa * w + ca * h
             lays = {_dsn_layer(l) for l in ps.get("layers", ())}
             dsn_pins.append((p["x"] + dsn_dx, p["y"] + dsn_dy, w, h, lays))
     n_dsn_layers = len(dsn["layers"]) if dsn else 0

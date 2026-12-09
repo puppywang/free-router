@@ -108,6 +108,25 @@ class Decaps(unittest.TestCase):
                 result = decap_pairs(board([ic, connector, cap]))
                 self.assertEqual(result[0]["ic_pad"].key, "U1.1")
 
+    def test_explicit_port_bypass_owner_requires_actual_same_net_pin(self):
+        from free_router.semantic import decap_pairs
+        port = comp("USB1", 0, 0, [(1, "VBUS_P1", 0, 0), (2, "DATA", 0, 20), (3, "GND", 0, 40)])
+        cap = comp("C2", 70, 0, [(1, "VBUS_P1", 0, 0), (2, "GND", 10, 0)], fp="C0603")
+        switch = comp("PSW1", 500, 0, [(1, "VBUS_P1", 0, 0), (2, "GND", 0, 20),
+                      (3, "FLAG", 20, 0), (4, "EN", 20, 20), (5, "LIMIT", 40, 0), (6, "VBUS_5V", 40, 20)])
+        for with_switch in (False, True):
+            with self.subTest(with_switch=with_switch):
+                b = board([port, cap] + ([switch] if with_switch else []))
+                pairs = decap_pairs(b, owners={"C2": "USB1.1"})
+                self.assertEqual(pairs[0]["ic_pad"].key, "USB1.1")
+                self.assertEqual(pairs[0]["owner_source"], "config")
+        b = board([port, cap, switch])
+        for invalid in ("USB1.2", "C2.1", "UNKNOWN.1"):
+            with self.subTest(invalid_owner=invalid):
+                pairs = decap_pairs(b, owners={"C2": invalid})
+                self.assertEqual(pairs[0]["ic_pad"].key, "PSW1.1")
+                self.assertNotEqual(pairs[0]["owner_source"], "config")
+
     def test_far_cap_gets_a_legal_move_next_to_the_pin(self):
         pins = [(1, "+3V3", -100, 60), (2, "GND", -100, 20), (3, "SIG", -100, -20), (4, "SIG2", -100, -60),
                 (5, "A", 100, 60), (6, "B", 100, 20), (7, "C", 100, -20), (8, "D", 100, -60)]

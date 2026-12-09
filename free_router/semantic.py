@@ -75,10 +75,11 @@ def _sch_dist(board: Board, cap: Comp, ic_ref: str, net: str, *, page_aware: boo
 
 
 def decap_pairs(board: Board, owners: dict | None = None, ignore=()) -> list:
-    """Assign every 2-pin cap between a power net and GND to an IC power pin.
+    """Assign every 2-pin cap between a power net and GND to its target power pin.
 
-    Owner IC, in order of trust: `owners` override ({cap: "U3" | "U3.5"}), same-page schematic proximity,
-    else the IC with the nearest same-net pin on the PCB. A snapshot without any page IDs retains legacy
+    Owner, in order of trust: `owners` override ({cap: "U3" | "U3.5"}), same-page schematic proximity,
+    then the IC with the nearest same-net pin on the PCB. An explicit owner can also be a connector's
+    actual same-net power pin. A snapshot without any page IDs retains legacy
     single-page behavior; an unknown page in a page-aware snapshot supplies no proximity evidence.
     Within an owner, pins get one cap each (nearest first) while pins remain. Returns [{cap, power_pad,
     gnd_pad, ic_pad, net, owner_source, shared_pin, farads}].
@@ -102,17 +103,20 @@ def decap_pairs(board: Board, owners: dict | None = None, ignore=()) -> list:
         if pw.net not in pwr:
             continue
         ic_pins = [p for p in nets.get(pw.net, []) if _serves_supply(board.comps[p.comp])]
-        if not ic_pins:
-            continue
         ics = sorted({p.comp for p in ic_pins})
         owner, src, pin = None, None, None
         o = owners.get(c.ref)
         if o:
             ref, _, num = str(o).partition(".")
-            cand = [p for p in ic_pins if p.comp == ref and (not num or p.num == num)]
+            # An explicit engineering target may be a port bypass capacitor.
+            # Honor that declaration only when its real pad shares this supply.
+            cand = [p for p in nets.get(pw.net, []) if p.comp == ref and
+                    p.comp != c.ref and (not num or p.num == num)]
             if cand:
                 owner, src = ref, "config"
                 pin = cand[0] if num else None
+        if owner is None and not ic_pins:
+            continue
         if owner is None and board.sch:
             ds = [(d, ic) for ic in ics
                   for d in [_sch_dist(board, c, ic, pw.net, page_aware=page_aware)] if d is not None]

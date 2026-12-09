@@ -12,6 +12,47 @@ from dataclasses import dataclass, field
 ALL_LAYERS = "*"  # pad present on every copper layer (through-hole)
 
 
+@dataclass(frozen=True)
+class PadShape:
+    """One layer of copper in board/editor mil, after the complete DSN placement transform.
+
+    circle uses one centre and radius; rect/polygon use their actual boundary vertices;
+    path with one/two points is a round/oval copper stroke. Unknown/ambiguous input is
+    retained with exact=False and never used as an axis-aligned connectivity proxy.
+    Polygon aperture is metadata only: the Specctra polygon reader ignores it.
+    """
+    kind: str
+    layer: str
+    points: tuple
+    radius: float = 0.0
+    exact: bool = True
+    aperture: float = 0.0
+    source_kind: str = ""
+
+    @property
+    def copper_known(self) -> bool:
+        if not self.exact:
+            return False
+        if self.kind == "circle":
+            return len(self.points) == 1 and self.radius > 0
+        if self.kind in ("rect", "polygon"):
+            return len(self.points) >= 3
+        return self.kind == "path" and 1 <= len(self.points) <= 2 and self.radius > 0
+
+    def bounds(self):
+        if not self.points:
+            return None
+        radius = self.radius if self.kind in ("circle", "path") else 0.0
+        xs, ys = zip(*self.points)
+        return min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius
+
+    def mapped(self, transform, layer=None):
+        """Apply a rigid transform; the caller already knows the input coordinate frame."""
+        return PadShape(self.kind, self.layer if layer is None else layer,
+                        tuple(transform(x, y) for x, y in self.points), self.radius,
+                        self.exact, self.aperture, self.source_kind)
+
+
 @dataclass
 class Pad:
     comp: str
@@ -22,6 +63,16 @@ class Pad:
     w: float = 20.0
     h: float = 20.0
     layers: frozenset = frozenset({"Top"})
+    # Appended for positional compatibility. None is the legacy estimated rectangle;
+    # an empty tuple means DSN geometry was unavailable, not permission to estimate it.
+    geometry: tuple[PadShape, ...] | None = None
+
+    def geometry_on(self, layer: str) -> tuple[PadShape, ...]:
+        return tuple(s for s in self.geometry or () if s.layer in (layer, ALL_LAYERS))
+
+    def geometry_exact_on(self, layer: str) -> bool:
+        shapes = self.geometry_on(layer)
+        return bool(shapes) and all(s.copper_known for s in shapes)
 
     @property
     def key(self) -> str:

@@ -11,7 +11,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from .model import Board, Pad
+from .model import Board, Pad, PadShape
 
 
 def _pt_seg_dist(px, py, ax, ay, bx, by):
@@ -27,6 +27,115 @@ def _in_rect(px, py, r, grow=0.0):
     return r[0] - grow <= px <= r[2] + grow and r[1] - grow <= py <= r[3] + grow
 
 
+def _polygon_edges(points):
+    return zip(points, points[1:] + points[:1])
+
+
+def _point_in_polygon(x, y, points):
+    inside = False
+    for (ax, ay), (bx, by) in _polygon_edges(points):
+        distance, _ = _pt_seg_dist(x, y, ax, ay, bx, by)
+        if distance <= 1e-9:
+            return True
+        if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+            inside = not inside
+    return inside
+
+
+def shape_copper_distance(shape: PadShape, x: float, y: float):
+    """Euclidean distance to known filled copper, or None for an unsupported shape."""
+    if not shape.copper_known:
+        return None
+    if shape.kind == "circle":
+        cx, cy = shape.points[0]
+        return max(0.0, math.hypot(x - cx, y - cy) - shape.radius)
+    if shape.kind == "path":
+        a, b = shape.points[0], shape.points[-1]
+        distance, _ = _pt_seg_dist(x, y, *a, *b)
+        return max(0.0, distance - shape.radius)
+    if _point_in_polygon(x, y, shape.points):
+        return 0.0
+    return min(_pt_seg_dist(x, y, *a, *b)[0] for a, b in _polygon_edges(shape.points))
+
+
+def pad_copper_distance(pad: Pad, layer: str, x: float, y: float):
+    """Known DSN copper distance on one layer. None means it cannot prove contact.
+
+    Legacy estimated rectangles intentionally stay a separate graph path; callers
+    requiring exact geometry should first require pad.geometry_exact_on(layer).
+    """
+    values = [distance for shape in pad.geometry_on(layer)
+              if (distance := shape_copper_distance(shape, x, y)) is not None]
+    return min(values) if values else None
+
+
+def _crossing_parameter(a, b, c, d):
+    ax, ay = a
+    rx, ry = b[0] - ax, b[1] - ay
+    sx, sy = d[0] - c[0], d[1] - c[1]
+    denominator = rx * sy - ry * sx
+    if abs(denominator) <= 1e-12:
+        return None  # collinear contacts are covered by vertex projections
+    qx, qy = c[0] - ax, c[1] - ay
+    t = (qx * sy - qy * sx) / denominator
+    u = (qx * ry - qy * rx) / denominator
+    if -1e-10 <= t <= 1 + 1e-10 and -1e-10 <= u <= 1 + 1e-10:
+        return max(0.0, min(1.0, t))
+    return None
+
+
+def _shape_parameters(shape, segment):
+    a, b = (segment.x1, segment.y1), (segment.x2, segment.y2)
+    candidates = {0.0, 1.0}
+    for x, y in shape.points:
+        candidates.add(_pt_seg_dist(x, y, *a, *b)[1])
+    if shape.kind in ("rect", "polygon"):
+        edges = _polygon_edges(shape.points)
+    elif shape.kind == "path" and len(shape.points) > 1:
+        edges = zip(shape.points, shape.points[1:])
+    else:
+        edges = ()
+    for c, d in edges:
+        t = _crossing_parameter(a, b, c, d)
+        if t is not None:
+            candidates.add(t)
+    return candidates
+
+
+def pad_trace_contacts(pad: Pad, segment):
+    """Actual centreline positions whose copper touches the pad, including segment bodies.
+
+    Each contact becomes a split node later, with its proportional segment length.
+    No contact creates a zero-length shortcut to an entire unsplit segment.
+    """
+    if not pad.on(segment.layer):
+        return ()
+    grow = segment.w / 2
+    box = pad.rect(grow)
+    if (max(segment.x1, segment.x2) < box[0] or min(segment.x1, segment.x2) > box[2] or
+            max(segment.y1, segment.y2) < box[1] or min(segment.y1, segment.y2) > box[3]):
+        return ()
+    if pad.geometry is None:
+        # Preserve the old estimated AABB semantics when no real DSN was supplied.
+        x0, y0, x1, y1 = box
+        shapes = (PadShape("rect", segment.layer,
+                           ((x0, y0), (x1, y0), (x1, y1), (x0, y1))),)
+        threshold = 0.0
+    else:
+        shapes = tuple(shape for shape in pad.geometry_on(segment.layer) if shape.copper_known)
+        threshold = grow
+    result = set()
+    projection = _pt_seg_dist(pad.x, pad.y, segment.x1, segment.y1, segment.x2, segment.y2)[1]
+    for shape in shapes:
+        for t in _shape_parameters(shape, segment) | {projection}:
+            x = segment.x1 + t * (segment.x2 - segment.x1)
+            y = segment.y1 + t * (segment.y2 - segment.y1)
+            distance = shape_copper_distance(shape, x, y)
+            if distance is not None and distance <= threshold + 1e-9:
+                result.add(round(t, 12))
+    return tuple(sorted(result))
+
+
 class CopperGraph:
     """Weighted graph; node ids are strings: 'pad:U1.5', 'seg:12:a', 'seg:12:b', 'via:3', 'plane:GND:Inner1'."""
 
@@ -35,6 +144,7 @@ class CopperGraph:
         self.adj: dict = defaultdict(list)  # node -> [(node, length, vias)]
         self.node_net: dict = {}
         self.node_xy: dict = {}
+        self._cuts: dict = {}
         self._build()
 
     # ------------------------------------------------------------------
@@ -63,7 +173,7 @@ class CopperGraph:
             a, c = f"seg:{i}:a", f"seg:{i}:b"
             self._node(a, s.net, (s.x1, s.y1))
             self._node(c, s.net, (s.x2, s.y2))
-            self._edge(a, c, s.length)
+            self._cuts[i] = {0.0: a, 1.0: c}
         for i, v in enumerate(b.vias):
             self._node(f"via:{i}", v.net, (v.x, v.y))
 
@@ -73,6 +183,13 @@ class CopperGraph:
             pads = nets.get(net, [])
             self._connect_net(net, segs, vias, pads)
 
+        # Contacts in the middle of a segment are real graph nodes. Link consecutive
+        # cuts using their actual distance, retaining every part of the original line.
+        for i, cuts in self._cuts.items():
+            ordered = sorted(cuts.items())
+            for (ta, a), (tb, bnode) in zip(ordered, ordered[1:]):
+                self._edge(a, bnode, (tb - ta) * b.segs[i].length)
+
         # planes: every via / through-hole pad of the net touches the pour on that layer
         for net, layers in b.planes.items():
             for lay in layers:
@@ -81,7 +198,7 @@ class CopperGraph:
                 for i in by_net_vias.get(net, []):
                     self._edge(pn, f"via:{i}", 0.0)
                 for p in nets.get(net, []):
-                    if p.on(lay):
+                    if p.on(lay) and (p.geometry is None or p.geometry_exact_on(lay)):
                         self._edge(pn, f"pad:{p.key}", 0.0)
 
     def _connect_net(self, net, seg_ids, via_ids, pads):

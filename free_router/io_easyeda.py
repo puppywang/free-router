@@ -188,35 +188,31 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
             and not ("dsn_offset_x" in spec and "dsn_offset_y" in spec)):
         dsn_dx, dsn_dy = outline[0], outline[1]
 
-    # ---- DSN pin geometry, matched to board.json pins by position ---------
+    # ---- DSN copper, already placed by the DSN pin/package transform ------
+    # Do not rotate a baked polygon again using the editor component angle.
     dsn_pins = []
     if dsn:
         for p in dsn["pins"]:
-            ps = dsn["padstacks"].get(p["padstack"], {})
-            bb = ps.get("bbox")
-            if not bb:
-                continue
-            w, h = bb[2] - bb[0], bb[3] - bb[1]
-            angle = p["rot"] % 180
-            if abs(angle - 90.0) < 1e-9:
-                w, h = h, w
-            elif min(abs(angle), abs(angle - 180.0)) >= 1e-9:
-                # Pad currently stores an axis-aligned box. Enclose arbitrary
-                # rotations instead of silently retaining the unrotated size.
-                a = math.radians(angle)
-                ca, sa = abs(math.cos(a)), abs(math.sin(a))
-                w, h = ca * w + sa * h, sa * w + ca * h
-            lays = {_dsn_layer(l) for l in ps.get("layers", ())}
-            dsn_pins.append((p["x"] + dsn_dx, p["y"] + dsn_dy, w, h, lays))
-    n_dsn_layers = len(dsn["layers"]) if dsn else 0
+            geometry = tuple(shape.mapped(lambda x, y: (x + dsn_dx, y + dsn_dy),
+                                          _dsn_layer(shape.layer))
+                             for shape in p.get("geometry", ()))
+            lays = {shape.layer for shape in geometry}
+            dsn_pins.append({"x": p["x"] + dsn_dx, "y": p["y"] + dsn_dy,
+                             "net": p.get("net", ""), "geometry": geometry,
+                             "layers": lays})
+    dsn_layers = {_dsn_layer(layer) for layer in dsn["layers"]} if dsn else set()
 
-    def match(x, y):
-        best, bd = None, 3.0
+    def match(x, y, net):
+        best, bd, ambiguous = None, 3.0, False
         for q in dsn_pins:
-            d = abs(q[0] - x) + abs(q[1] - y)
-            if d < bd:
-                best, bd = q, d
-        return best
+            if q["net"] != net:
+                continue
+            d = abs(q["x"] - x) + abs(q["y"] - y)
+            if d < bd - 1e-9:
+                best, bd, ambiguous = q, d, False
+            elif best is not None and abs(d - bd) <= 1e-9 and q["geometry"] != best["geometry"]:
+                ambiguous = True
+        return None if ambiguous else best
 
     # ---- layers ----------------------------------------------------------
     layer_set = set()
@@ -234,22 +230,36 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     # ---- components ------------------------------------------------------
     fixed = set(spec.get("fixed", {}))
     comps = {}
+    geometry_unmatched = []
     for c in raw["comps"]:
         side = "Bottom" if c.get("layer") == 2 else "Top"
         bb = c["bbox"]
         pads = []
         for pin in c["pins"]:
-            m = match(pin["x"], pin["y"]) if dsn_pins else None
+            px, py = float(pin["x"]), float(pin["y"])
+            net = pin.get("net") or ""
+            m = match(px, py, net) if dsn_pins else None
             if m:
-                w, h, lays = m[2], m[3], m[4]
-                if n_dsn_layers and len(lays) >= n_dsn_layers:
+                geometry, lays = m["geometry"], m["layers"]
+                boxes = [box for shape in geometry if (box := shape.bounds()) is not None]
+                if boxes:
+                    # w/h still describe a conservative box centred on the native pin anchor,
+                    # including asymmetric library-shape offsets and native coordinate rounding.
+                    w = 2 * max(abs(edge - px) for box in boxes for edge in (box[0], box[2]))
+                    h = 2 * max(abs(edge - py) for box in boxes for edge in (box[1], box[3]))
+                else:
+                    w = h = 20.0
+                if dsn_layers and dsn_layers.issubset(lays):
                     lays = {ALL_LAYERS}
             else:
                 w = h = 20.0
                 th = "TH" in c["fp"].upper().split("_")[0] or "-TH" in c["fp"].upper()
                 lays = {ALL_LAYERS} if th else {side}
-            pads.append(Pad(c["des"], str(pin["n"]), pin.get("net") or "", float(pin["x"]), float(pin["y"]),
-                            float(w), float(h), frozenset(lays)))
+                geometry = () if dsn_pins else None
+                if dsn_pins:
+                    geometry_unmatched.append(f"{c['des']}.{pin['n']}")
+            pads.append(Pad(c["des"], str(pin["n"]), net, px, py,
+                            float(w), float(h), frozenset(lays), geometry))
         if not dsn_pins:
             _estimate_pad_sizes(pads)
         value = str(c.get("value") or sch.get(c["des"], {}).get("value", ""))
@@ -303,7 +313,12 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     return Board(outline=outline, layers=layers, comps=comps, segs=segs, vias=vias, rules=rules, planes=planes,
                  diff_pairs=list(spec.get("diff_pairs", [])), routed=tracks is not None or ses is not None,
                  source={"board": board_path, "tracks": tracks_path, "floorplan": floorplan_path, "dsn": dsn_path,
-                         "sch": sch_path, "spec": spec, "dsn_to_board_offset": [dsn_dx, dsn_dy]},
+                         "sch": sch_path, "spec": spec, "dsn_to_board_offset": [dsn_dx, dsn_dy],
+                         "pad_geometry": {"schema": "dsn-pad-copper/v1",
+                                          "frame": "editor mil; DSN transforms already applied",
+                                          "unmatched": geometry_unmatched,
+                                          "warnings": dsn.get("geometry_warnings", []) if dsn else [],
+                                          "estimated": not bool(dsn_pins)}},
                  sch={k: v for k, v in sch.items() if k in comps})
 
 

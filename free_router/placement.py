@@ -24,8 +24,22 @@ def transformed(comp: Comp, x: float | None = None, y: float | None = None, rot:
     pads = []
     for p in comp.pads:
         lx, ly = _rot(p.x - comp.x, p.y - comp.y, d)
-        w, h = (p.h, p.w) if round(d) % 180 == 90 else (p.w, p.h)
-        pads.append(Pad(p.comp, p.num, p.net, nx + lx, ny + ly, w, h, p.layers))
+        px, py = nx + lx, ny + ly
+
+        def move_shape(gx, gy):
+            rx, ry = _rot(gx - comp.x, gy - comp.y, d)
+            return nx + rx, ny + ry
+
+        geometry = None if p.geometry is None else tuple(shape.mapped(move_shape) for shape in p.geometry)
+        boxes = [box for shape in geometry or () if (box := shape.bounds()) is not None]
+        if boxes:
+            w = 2 * max(abs(edge - px) for box in boxes for edge in (box[0], box[2]))
+            h = 2 * max(abs(edge - py) for box in boxes for edge in (box[1], box[3]))
+        else:
+            a = math.radians(d)
+            ca, sa = abs(round(math.cos(a), 12)), abs(round(math.sin(a), 12))
+            w, h = ca * p.w + sa * p.h, sa * p.w + ca * p.h
+        pads.append(Pad(p.comp, p.num, p.net, px, py, w, h, p.layers, geometry))
     x0, y0, x1, y1 = comp.bbox
     corners = [_rot(cx - comp.x, cy - comp.y, d) for cx in (x0, x1) for cy in (y0, y1)]
     bbox = (nx + min(c[0] for c in corners), ny + min(c[1] for c in corners),

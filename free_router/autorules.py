@@ -32,7 +32,7 @@ import re
 
 from . import fab
 from .model import Board, Comp, is_gnd
-from .semantic import _is_cap, detect_diff_pairs, gnd_nets, pair_speed, power_nets
+from .semantic import _is_cap, detect_diff_pairs, gnd_nets, pair_speed, power_nets, series_parts
 
 MIL_MM = 0.0254
 OZ_MIL = 1.378  # 1 oz/ft^2 copper = 35 um
@@ -670,7 +670,8 @@ def _ceil(v: float, step: float = 0.5) -> float:
 
 # ------------------------------------------------------------------------------------------------- pairs
 _PAIR_TYPES = [
-    (re.compile(r"USB|^D[PM]$|^D[+-]$"), "usb", 90.0, True, "USB 2.0（90 Ω 差分）"),
+    (re.compile(r"USB[ _-]?3|(?:^|_)SS[RT]X"), "usb3", 90.0, True, "USB SuperSpeed（90 Ω 差分）"),
+    (re.compile(r"USB|^D[PM]$|^D[+-]$|(?:^|_)HSD\d*[+-]"), "usb", 90.0, True, "USB 2.0（90 Ω 差分）"),
     (re.compile(r"CAN"), "can", 120.0, False, "CAN（120 Ω，慢速总线，阻抗不关键）"),
     (re.compile(r"RS485|RS422|485|422"), "rs485", 120.0, False, "RS-485/422（120 Ω，慢速总线，阻抗不关键）"),
     (re.compile(r"LIN"), "lin", None, False, "LIN（单线，不是差分）"),
@@ -682,11 +683,24 @@ _PAIR_TYPES = [
 ]
 
 
-def pair_type(p: str, n: str):
+def pair_type(p: str, n: str, board: Board | None = None):
+    """Infer the interface, including both legs across series AC-coupling capacitors.
+
+    An anonymous segment is inherited only when both legs agree on one named interface.
+    This prevents a USB SuperSpeed capacitor segment from silently receiving generic 100 ohm rules.
+    """
     name = (p + " " + n).upper()
     for rx, key, z, crit, what in _PAIR_TYPES:
         if rx.search(p.upper()) or rx.search(n.upper()) or rx.search(name):
             return key, z, crit, what
+    if board is not None:
+        legs = [{t[0]: t for _, _, other in series_parts(board, net)
+                 if (t := pair_type(other.net, other.net))[0] != "generic"} for net in (p, n)]
+        common = set(legs[0]) & set(legs[1])
+        if len(legs[0]) == len(legs[1]) == len(common) == 1:
+            key = next(iter(common))
+            kind, z, crit, what = legs[0][key]
+            return kind, z, crit, what + "；由两腿串联器件另一侧识别"
     return "generic", 100.0, True, "未知类型，按 100 Ω 差分"
 
 
@@ -826,7 +840,7 @@ def generate(board: Board, spec: dict | None = None, analysis_cfg: dict | None =
     fp_pairs = {frozenset((d.get("p"), d.get("n"))): d for d in spec.get("diff_pairs") or []}
     for dp in detect_diff_pairs(board):
         P, N = dp["p"], dp["n"]
-        key, zd, crit, what = pair_type(P, N)
+        key, zd, crit, what = pair_type(P, N, board)
         speed = pair_speed(board, dp)
         relaxed = crit and key in (opts.get("uncontrolled") or ())
         fs_usb = crit and key == "usb" and speed == "fs"

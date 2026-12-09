@@ -35,7 +35,7 @@ python -m unittest discover -s tests                               # 测试
 | `work/route.dsn` | 否 | Specctra 导出，提供精确焊盘尺寸和通孔/贴片层信息 |
 | `work/sch.json`（或 `sch_geometry.json`） | 建议 | 原理图器件快照：位号、值、位置、引脚位置。提供器件值（区分 2.2uF / 100nF、识别大容量电容），并按「原理图里画在哪个 IC 旁边」判断退耦电容属于谁。MCP 的 `pcb_flow_analyze` 会尽量自动导出 |
 
-也可以用 `--board/--tracks/--floorplan/--dsn/--sch` 分别指定。`--tracks` 还可以直接给自动布线器输出的 Specctra 会话文件（`.ses`，Freerouting / fastroute），不必先导回编辑器，适合比较不同引擎或参数的布线结果（见 [docs/router-engine-trial.md](docs/router-engine-trial.md)）。坐标单位为 mil，原点在板中心，y 轴向上（与 EasyEDA Pro 一致）。
+也可以用 `--board/--tracks/--floorplan/--dsn/--sch` 分别指定。`--tracks` 还可以直接给自动布线器输出的 Specctra 会话文件（`.ses`，Freerouting / fastroute），不必先导回编辑器，适合比较不同引擎或参数的布线结果（见 [docs/router-engine-trial.md](docs/router-engine-trial.md)）。坐标单位为 mil，保留 EasyEDA Pro 编辑器的坐标原点，y 轴向上。板框无需以原点为中心：读取 DSN / SES 时，优先使用 `floorplan.json` 的 `dsn_offset_x` / `dsn_offset_y`；缺省时用同名焊盘推断平移，旧的居中板数据仍可读取。
 
 ## 输出
 

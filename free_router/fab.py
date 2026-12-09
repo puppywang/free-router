@@ -104,11 +104,19 @@ def editor_limits(cfg: dict) -> dict:
                 return v
         return next((v for v in g.values() if isinstance(v, dict)), None)
 
+    def mm(value, entry):
+        # EasyEDA stores the selected unit on each rule, not once on the document.
+        # Older snapshots omitted it and used mm. Never infer it from the magnitude.
+        unit = str(entry.get("unit", "mm")).strip().lower()
+        if unit not in ("mm", "mil"):
+            raise ValueError(f"Unsupported editor rule unit: {unit!r}")
+        return float(value) * (MIL_MM if unit == "mil" else 1.0)
+
     tr = rule("Physics", "Track")
     if tr:
         row = (tr.get("form", {}).get("data") or {}).get("1") or {}
         if row.get("minValue") is not None:
-            out["track_min_mil"] = row["minValue"] / MIL_MM
+            out["track_min_mil"] = mm(row["minValue"], tr) / MIL_MM
     sp = rule("Spacing", "Safe Spacing")
     if sp and sp.get("tables"):
         rows, cols = sp["row"], sp["column"]
@@ -125,41 +133,41 @@ def editor_limits(cfg: dict) -> dict:
             return tab[i2][j2] if j2 is not None and i2 < len(tab) and j2 < len(tab[i2]) else None
         tt = get("Track", "Track")
         if tt is not None:
-            out["track_track_mil"] = tt / MIL_MM
+            out["track_track_mil"] = mm(tt, sp) / MIL_MM
         cu = [get(a, b) for a in _COPPER for b in _COPPER]
         cu = [v for v in cu if v is not None]
         if cu:
-            out["copper_clear_mil"] = max(cu) / MIL_MM  # one DSN clearance has to satisfy every copper pair
+            out["copper_clear_mil"] = mm(max(cu), sp) / MIL_MM  # one DSN clearance has to satisfy every copper pair
         tp = get("SMD Pad", "Track")
         if tp is not None:
-            out["track_pad_mil"] = tp / MIL_MM
+            out["track_pad_mil"] = mm(tp, sp) / MIL_MM
         ol = [get("Board Outline", c) for c in _COPPER]
         ol = [v for v in ol if v is not None]
         if ol:
-            out["copper_to_outline_mm"] = max(ol)
+            out["copper_to_outline_mm"] = mm(max(ol), sp)
         hole = [get("Hole", c) for c in _COPPER]
         hole = [v for v in hole if v is not None]
         if hole:
-            out["hole_to_copper_mm"] = max(hole)
+            out["hole_to_copper_mm"] = mm(max(hole), sp)
     via = rule("Physics", "Via Size")
     if via:
         f = via.get("form", {})
         if f.get("viaInnerdiameterMin") is not None:
-            out["via_drill_min_mm"] = f["viaInnerdiameterMin"]
+            out["via_drill_min_mm"] = mm(f["viaInnerdiameterMin"], via)
         if f.get("viaOuterdiameterMin") is not None:
-            out["via_diameter_min_mm"] = f["viaOuterdiameterMin"]
+            out["via_diameter_min_mm"] = mm(f["viaOuterdiameterMin"], via)
     oth = rule("Spacing", "Other Spacing")
     if oth and oth.get("form", {}).get("hole2Hole") is not None:
-        out["hole_to_hole_mm"] = oth["form"]["hole2Hole"]
+        out["hole_to_hole_mm"] = mm(oth["form"]["hole2Hole"], oth)
     dp = rule("Physics", "Differential Pair")
     if dp:
         f = dp.get("form", {})
         w = ((f.get("strokeWidthTables") or {}).get("data") or {}).get("1") or {}
         s = ((f.get("diffPairSpacingTables") or {}).get("data") or {}).get("1") or {}
         if w.get("minValue") is not None:
-            out["pair_width_min_mil"] = w["minValue"] / MIL_MM
+            out["pair_width_min_mil"] = mm(w["minValue"], dp) / MIL_MM
         if s.get("minValue") is not None:
-            out["pair_gap_min_mil"] = s["minValue"] / MIL_MM
+            out["pair_gap_min_mil"] = mm(s["minValue"], dp) / MIL_MM
     return {k: round(v, 3) for k, v in out.items()}
 
 

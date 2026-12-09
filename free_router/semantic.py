@@ -264,12 +264,13 @@ def _pt_seg(px, py, s):
 
 
 _SLOW_PAIR_RX = re.compile(r"CAN|LIN|RS485|RS422|485", re.I)
-_USB_PAIR_RX = re.compile(r"USB|^D[PM]$|^D[+-]$|_D[PM]$", re.I)
+_USB_SS_PAIR_RX = re.compile(r"USB[ _-]?3|(?:^|_)SS[RT]X", re.I)
+_USB_PAIR_RX = re.compile(r"USB|^D[PM]$|^D[+-]$|_D[PM]$|(?:^|_)HSD\d*[+-]", re.I)
 # Parts that put a USB pair at high speed (480 Mbit/s): ULPI PHYs, HS hubs and bridges, MCUs with an internal HS PHY.
 # Without one of these on the pair (directly or through series parts) a USB pair is taken as full speed (12 Mbit/s,
 # e.g. an MCU's built-in FS PHY such as STM32H7 / F4 / RP2040 / ESP32-S3), where skew and impedance hardly matter.
 _USB_HS_PART_RX = re.compile(
-    r"USB33[0-9]{2}|USB334\d|TUSB121\d|USB25\d\d|USB2514|FE1\.1|GL85\d|GL3523|CH33[45]|FT2?232H|FT4232H|FT60[01]|"
+    r"USB33[0-9]{2}|USB334\d|TUSB121\d|USB25\d\d|USB2514|FE1\.1|GL85\d|GL3523|VL822|VL160|CH33[45]|FT2?232H|FT4232H|FT60[01]|"
     r"CH347|CYUSB|CY7C68|LAN95\d\d|LAN78\d\d|AX88\d|RTL815\d|M?IMXRT|STM32F7[23]3|STM32U5[AFG]|STM32H7R|STM32N6|"
     r"CH32V30[57]|ESP32-?P4|LPC55S?[26]|ATSAM[ESV]7|SAM[ESV]7", re.I)
 
@@ -283,6 +284,9 @@ def pair_speed(board: Board, dp: dict) -> str:
     P, N = dp["p"], dp["n"]
     if _SLOW_PAIR_RX.search(P):
         return "slow"
+    # SuperSpeed TX/RX cannot be classified as the full-speed MCU D+/D- interface.
+    if _USB_SS_PAIR_RX.search(P) or _USB_SS_PAIR_RX.search(N):
+        return "hs"
     if not (_USB_PAIR_RX.search(P) or _USB_PAIR_RX.search(N)):
         return "hs"
     nets = board.nets()

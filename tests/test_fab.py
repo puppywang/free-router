@@ -97,6 +97,40 @@ class EditorRules(unittest.TestCase):
         self.assertAlmostEqual(self.ed["copper_to_outline_mm"], 0.3, places=3)
         self.assertAlmostEqual(self.ed["pair_gap_min_mil"], 6.0, places=2)
 
+    def test_mil_snapshot_keeps_physical_widths_and_holes(self):
+        import json
+        from pathlib import Path
+        config = json.loads((Path(__file__).parent / "data/easyeda_mil_rules.json").read_text(encoding="utf-8"))
+        limits = fab.editor_limits(config)
+        self.assertEqual(limits["track_min_mil"], 5.0)
+        self.assertEqual(limits["track_track_mil"], 4.0)
+        self.assertEqual(limits["copper_clear_mil"], 6.0)
+        self.assertEqual(limits["pair_width_min_mil"], 5.0)
+        self.assertEqual(limits["pair_gap_min_mil"], 4.0)
+        self.assertAlmostEqual(limits["via_drill_min_mm"], 0.178, places=3)
+        self.assertAlmostEqual(limits["via_diameter_min_mm"], 0.381, places=3)
+        self.assertAlmostEqual(limits["copper_to_outline_mm"], 0.3, places=3)
+        self.assertAlmostEqual(limits["hole_to_hole_mm"], 0.3, places=3)
+
+    def test_rule_units_can_differ_and_unknown_units_are_rejected(self):
+        import json
+        from pathlib import Path
+        config = json.loads((Path(__file__).parent / "data/easyeda_default_rules.json").read_text(encoding="utf-8"))
+        config = config.get("config", config)
+        track = config["Physics"]["Track"]["copperThickness1oz"]
+        track["unit"] = "mil"
+        track["form"]["data"]["1"]["minValue"] = 5.0
+        limits = fab.editor_limits(config)
+        self.assertEqual(limits, self.ed)
+        track["unit"] = "furlong"
+        with self.assertRaisesRegex(ValueError, "Unsupported editor rule unit"):
+            fab.editor_limits(config)
+
+    def test_legacy_rule_without_unit_is_mm(self):
+        self.assertEqual(fab.editor_limits({"Physics": {"Track": {"legacy": {
+            "form": {"data": {"1": {"minValue": 0.127}}}}
+        }}})["track_min_mil"], 5.0)
+
     def test_check_and_effective(self):
         rows = {r["item"]: r for r in fab.check(self.ed)}
         self.assertTrue(all(r["verdict"] == "stricter" for r in rows.values()), rows)  # the editor default is cautious

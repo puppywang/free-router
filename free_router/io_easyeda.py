@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from statistics import median
 
 from .dsn import read_dsn
 from .ses import read_ses
@@ -105,6 +106,41 @@ def read_sch(path: str) -> dict:
     return out
 
 
+def _dsn_to_board_offset(raw: dict, dsn: dict | None, spec: dict) -> tuple[float, float]:
+    """Translate DSN coordinates into the editor frame using matching net/pad geometry.
+
+    EasyEDA exports from the lower-left board corner, while the editor origin is arbitrary.
+    The old centre-only transform silently misplaced every pad and SES trace on imported boards.
+    Small equal-cardinality nets provide independent translation observations; large plane nets
+    are excluded. A declared offset is the editor-to-DSN direction, hence the minus sign here.
+    """
+    if "dsn_offset_x" in spec and "dsn_offset_y" in spec:
+        return -float(spec["dsn_offset_x"]), -float(spec["dsn_offset_y"])
+    if not dsn:
+        return 0.0, 0.0
+    editor, exported = {}, {}
+    for c in raw.get("comps", []):
+        for p in c.get("pins", []):
+            if p.get("net"):
+                editor.setdefault(p["net"], []).append((float(p["x"]), float(p["y"])))
+    for p in dsn.get("pins", []):
+        if p.get("net"):
+            exported.setdefault(p["net"], []).append((float(p["x"]), float(p["y"])))
+    deltas = []
+    for net, ep in editor.items():
+        dp = exported.get(net, [])
+        if 0 < len(ep) == len(dp) <= 12:
+            deltas.extend((a[0] - b[0], a[1] - b[1]) for a, b in zip(sorted(ep), sorted(dp)))
+    if deltas:
+        dx, dy = median(p[0] for p in deltas), median(p[1] for p in deltas)
+        agree = sum(abs(x - dx) <= 0.25 and abs(y - dy) <= 0.25 for x, y in deltas)
+        if agree >= 2 and agree >= 0.75 * len(deltas):
+            return dx, dy
+    boundary = dsn.get("boundary") or (0, 0, 0, 0)
+    return (float(spec.get("board_center_x", 0)) - (boundary[0] + boundary[2]) / 2,
+            float(spec.get("board_center_y", 0)) - (boundary[1] + boundary[3]) / 2)
+
+
 def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: str | None = None,
                dsn_path: str | None = None, sch_path: str | None = None) -> Board:
     raw = _read_json(board_path)
@@ -122,15 +158,22 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     else:
         tracks = _read_json(tracks_path) if tracks_path else None
 
+    # Keep all geometry in the live editor frame, including non-centred imported projects.
+    dsn_dx, dsn_dy = _dsn_to_board_offset(raw, dsn, spec)
+
     # ---- outline ---------------------------------------------------------
     if "board_half_x" in spec or "board_half" in spec:
         hx = spec.get("board_half_x", spec.get("board_half"))
         hy = spec.get("board_half_y", spec.get("board_half"))
-        outline = (-hx, -hy, hx, hy)
+        boundary = dsn.get("boundary") if dsn else None
+        inferred_cx = (boundary[0] + boundary[2]) / 2 + dsn_dx if boundary else 0.0
+        inferred_cy = (boundary[1] + boundary[3]) / 2 + dsn_dy if boundary else 0.0
+        cx = float(spec.get("board_center_x", inferred_cx))
+        cy = float(spec.get("board_center_y", inferred_cy))
+        outline = (cx - hx, cy - hy, cx + hx, cy + hy)
     elif dsn and dsn["boundary"]:
         b = dsn["boundary"]
-        w, h = b[2] - b[0], b[3] - b[1]
-        outline = (-w / 2, -h / 2, w / 2, h / 2)
+        outline = (b[0] + dsn_dx, b[1] + dsn_dy, b[2] + dsn_dx, b[3] + dsn_dy)
     else:
         xs = [v for c in raw["comps"] for v in (c["bbox"]["minX"], c["bbox"]["maxX"])]
         ys = [v for c in raw["comps"] for v in (c["bbox"]["minY"], c["bbox"]["maxY"])]
@@ -139,8 +182,6 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     # ---- DSN pin geometry, matched to board.json pins by position ---------
     dsn_pins = []
     if dsn:
-        b = dsn["boundary"] or (0, 0, 0, 0)
-        ox, oy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
         for p in dsn["pins"]:
             ps = dsn["padstacks"].get(p["padstack"], {})
             bb = ps.get("bbox")
@@ -150,7 +191,7 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
             if round(p["rot"]) % 180 == 90:
                 w, h = h, w
             lays = {_dsn_layer(l) for l in ps.get("layers", ())}
-            dsn_pins.append((p["x"] - ox, p["y"] - oy, w, h, lays))
+            dsn_pins.append((p["x"] + dsn_dx, p["y"] + dsn_dy, w, h, lays))
     n_dsn_layers = len(dsn["layers"]) if dsn else 0
 
     def match(x, y):
@@ -232,10 +273,9 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
             vias.append(Via(v[0] or "", float(v[1]), float(v[2]), float(v[3]) if len(v) > 3 else 24.0,
                             float(v[4]) if len(v) > 4 else 12.0))
     if ses:
-        # session coordinates are in the DSN frame: shift to the board centre like the DSN pins above
-        if dsn and dsn["boundary"]:
-            b = dsn["boundary"]
-            sx, sy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        # Use the same transform for SES copper and DSN pins; never assume a centred editor origin.
+        if dsn:
+            sx, sy = -dsn_dx, -dsn_dy
         else:  # EasyEDA exports with the origin at the board's lower-left corner
             sx, sy = -outline[0], -outline[1]
         for net, lay, w, pts in ses["wires"]:
@@ -247,7 +287,7 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     return Board(outline=outline, layers=layers, comps=comps, segs=segs, vias=vias, rules=rules, planes=planes,
                  diff_pairs=list(spec.get("diff_pairs", [])), routed=tracks is not None or ses is not None,
                  source={"board": board_path, "tracks": tracks_path, "floorplan": floorplan_path, "dsn": dsn_path,
-                         "sch": sch_path, "spec": spec},
+                         "sch": sch_path, "spec": spec, "dsn_to_board_offset": [dsn_dx, dsn_dy]},
                  sch={k: v for k, v in sch.items() if k in comps})
 
 

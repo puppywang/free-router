@@ -1,6 +1,6 @@
 """Board model shared by every analysis pass.
 
-Units: mil. Origin at the board centre, y up (EasyEDA Pro convention).
+Units: mil. Keep the editor's origin, y up; the board need not be centred at (0, 0).
 Layer names: "Top", "Inner1", "Inner2", ..., "Bottom".
 """
 from __future__ import annotations

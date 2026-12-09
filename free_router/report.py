@@ -122,11 +122,11 @@ def summary_md(d: dict, top: int = 12) -> str:
     m = d["metrics"]
     p, r, s = m["placement"], m.get("routing"), m["semantic"]
     L = ["# free-router analysis", ""]
-    L.append(f"units: mil, origin board centre, y up · layers {', '.join(d['meta']['board']['layers'])} · "
+    L.append(f"units: mil, editor origin, y up · layers {', '.join(d['meta']['board']['layers'])} · "
              f"planes {d['meta']['board']['planes']} · fixed {', '.join(d['meta']['board']['fixed']) or '-'}")
     L.append("")
     L.append("## Metrics")
-    L.append(f"- placement: {p['components']} parts, {p['routing_nets']} routed nets, air-wire crossings **{p['crossings']}**, "
+    L.append(f"- placement: {p['components']} parts, {p['routing_nets']} nets requiring traces, air-wire crossings **{p['crossings']}**, "
              f"MST {p['mst_mm']} mm, RUDY peak {p['rudy_peak']} / overflow {p['rudy_overflow']}")
     g = m.get("global_route")
     if g:

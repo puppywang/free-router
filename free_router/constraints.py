@@ -2,7 +2,7 @@
 
 floorplan.json may carry `"constraints": [{...}]`. Every entry uses the field names of the analyser's
 `rules_proposed`, so a proposed rule can be copied in unchanged (`free-router rules accept`). Units: mil, board frame
-(origin at the board centre, y up); rects are [x0, y0, x1, y1].
+(the editor's origin is preserved, y up); rects are [x0, y0, x1, y1].
 
 | type | fields | violated when (amount_mil) |
 |---|---|---|

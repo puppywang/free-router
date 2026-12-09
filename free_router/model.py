@@ -6,6 +6,7 @@ Layer names: "Top", "Inner1", "Inner2", ..., "Bottom".
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 
 ALL_LAYERS = "*"  # pad present on every copper layer (through-hole)
@@ -53,7 +54,9 @@ class Comp:
 
     @property
     def is_connector(self) -> bool:
-        return self.ref[:1] in ("J", "P") or self.ref.startswith("TP") or "CONN" in self.fp.upper()
+        # Match a complete conventional designator prefix. A leading P alone
+        # also matches power ICs such as PW1 and PSW1, which are not connectors.
+        return bool(re.match(r"^(?:J|P|TP|CN|CON|USB)(?:\d|$)", self.ref, re.I)) or "CONN" in self.fp.upper()
 
     @property
     def is_ic(self) -> bool:

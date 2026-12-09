@@ -82,6 +82,32 @@ class Connectivity(unittest.TestCase):
 
 
 class Decaps(unittest.TestCase):
+    def test_power_ic_prefixes_are_not_hidden_by_usb_connector(self):
+        from free_router.semantic import decap_pairs
+        pins = [(1, "VBUS_5V", 0, 0), (2, "GND", 0, 20),
+                (3, "SIG", 20, 0), (4, "EN", 20, 20),
+                (5, "LIMIT", 40, 0), (6, "OUT", 40, 20)]
+        for ref in ("PW1", "PSW1"):
+            with self.subTest(power_ic=ref):
+                ic = comp(ref, 500, 0, pins, fp="SOT-23-6")
+                usb = comp("USB5", 0, 0, pins, fp="TYPE-C-24P")
+                cap = comp("C1", 20, 0, [(1, "VBUS_5V", 0, 0), (2, "GND", 10, 0)], fp="C0603")
+                result = decap_pairs(board([ic, usb, cap]))
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0]["ic_pad"].key, ref + ".1")
+
+    def test_conventional_connectors_are_not_supply_ics(self):
+        from free_router.semantic import decap_pairs
+        pins = [(1, "+3V3", 0, 0), (2, "GND", 0, 20),
+                (3, "A", 20, 0), (4, "B", 20, 20), (5, "C", 40, 0)]
+        for ref in ("J1", "P1", "TP1", "CN1", "CON1", "usb2"):
+            with self.subTest(connector=ref):
+                ic = comp("U1", 500, 0, pins, fp="SOT-23-5")
+                connector = comp(ref, 0, 0, pins, fp="HEADER")
+                cap = comp("C1", 20, 0, [(1, "+3V3", 0, 0), (2, "GND", 10, 0)], fp="C0603")
+                result = decap_pairs(board([ic, connector, cap]))
+                self.assertEqual(result[0]["ic_pad"].key, "U1.1")
+
     def test_far_cap_gets_a_legal_move_next_to_the_pin(self):
         pins = [(1, "+3V3", -100, 60), (2, "GND", -100, 20), (3, "SIG", -100, -20), (4, "SIG2", -100, -60),
                 (5, "A", 100, 60), (6, "B", 100, 20), (7, "C", 100, -20), (8, "D", 100, -60)]

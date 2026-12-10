@@ -12,10 +12,11 @@
   - 225/225 段预布线、109/109 个预布过孔原样保留。
 - **编辑器 DRC 只剩 1 项**，就是豁免的 HSD0 整网长度差（47.7 mil）。
 - USB 审计：20 对、21 组端点比较全部连通，5 路 TX 通道全过。唯一不过的是豁免的 HSD0 B 分支（见“豁免与已知限制”）。
-- 布后电源审计：**FAIL 5、PASS 61、UNKNOWN 86**。
+- 布后电源审计（编辑器原生铜皮）：**FAIL 5、PASS 87、UNKNOWN 60**。
   - 5 项 FAIL 都是 3V3 去耦电容出引脚时的 8 mil 窄段，这是取舍后有意保留的。
   - route-05 时有 38 项 FAIL。
-  - UNKNOWN 全部是“只凭 SES 无法证明”的项：THT 孔壁、平面回流、电流分配，详见下文。
+  - 60 项 UNKNOWN 里 55 项由 GND 平面审计补证为 PASS；4 项是端口大电容经 USB-A 脚 1 的 0.7 mm 金属化孔换层，人工判定可接受；1 项是 USB-C A1 的 GND 回流偏弱（CHECK，final-13 同样如此）。详见“原生快照复核”。
+- GND 平面审计：Inner1、Inner2 各 1 个外环、0 个浮岛；87 个 GND 过孔和 22 个金属化 GND 焊盘都同时接到两层平面；GND 是一个连通组（282 个节点）。
 - 丝印全部是我们自己的：
   - 端口号 P1–P4、LED 编号 1–4、输入标注 `5V IN USB-C`、板名 `VL822 USB 5Gbps 4-Port Hub`、版本 `Rev A  2026-12`；
   - 70 个位号全部摆放，其中 40 个在底层丝印；
@@ -93,11 +94,38 @@ USB（`route-09/usb-layered-audit.json`）：
   - VBUS 链经过 THT 脚（USB-A 脚 1、USB-C B4/B9），只凭 SES 无法证明孔壁导通；
   - 电流分配、镀层、温度等需要实测的假设。
 
-  final-13 是用编辑器快照补齐这类证据的。本板还没做这一步，见待办。
+  这些在 final-01 上用编辑器原生快照复核，见下一节。
 
 其他检查：
 - GND 回流：所有被检小焊盘都有 ≤ 61 mil 的回流过孔，没有盘中孔。大电容 GND 焊盘中心到过孔 86 mil：焊盘本身 3.5 mm 长，孔离焊盘边 8 mil。
 - 铺铜：两层 GND 重铺后各 1 个铜岛。
+
+## 原生快照复核（final-01）
+
+保存后的 PCB2_1 抓了一份编辑器原生快照（`final-01/native/native-snapshot.json`，SHA-256 `815ada69f3e5a276…`），用它重跑电源审计和 GND 平面审计。
+
+抓取脚本：
+- `audit-config/build_native_capture.py --document-uuid bbfbad6c5f95d054 --plan-output … --snapshot-output …`。文档 uuid 改成参数，不再写死 PCB2。
+- 模板 `audit-config/native-capture.template.js` 只改了一处：编辑器源码最后一条记录（POURED）末尾没有 `|`，原模板会报 “Unsupported native source record”。现在只对最后一行放宽这个要求。
+- 器件封装几何沿用 PCB2 的缓存（同一批封装）。
+
+电源审计（`final-01/power-audit-native/`，`--copper-source native`）：
+- 1104 条原生走线全部参与，162 个过孔全部和原生过孔对上，没有缺钻孔或孔径不符。
+- 结果 **FAIL 5、PASS 87、UNKNOWN 60**。和 SES 模式相比，26 项从 UNKNOWN 变成 PASS，没有任何一项变差：
+  - 两路降压的 EN、VIN 大电容和 VIN 高频电容；
+  - 每个端口的 VIN 馈电、VIN 大电容、VIN 高频电容、VBUS 到连接器、VBUS 输出高频电容。
+  - 其中 `PORTk_VIN_*` 在 SES 模式下受“共线点合并”影响（见豁免第 4 条），原生走线没有这个问题。
+- 5 项 FAIL 不变：CV13–17 出引脚 8 mil 段连续 2.20 / 1.89 / 1.19 / 1.24 / 1.30 mm。
+
+GND 平面审计（`final-01/gnd-plane-audit/`）：
+- Inner1、Inner2 各 1 个外环、95 个孔、4468.7 mm²、0 个浮岛。
+- 87 个 GND 过孔、22 个金属化 GND 焊盘都同时接到两层平面；没有非 GND 过孔或焊盘碰到平面；GND 只有一个连通组，没有脱离的部分。
+- 高速网参考平面：40 个网都检查了。扣除本网换层孔自身的反焊盘后，剩余空洞每网 ≤ 7.1 mil，全部位于本网换层点（final-13 最大 7.4 mil）。没有跨平面分割。
+- 和电源审计合并（`power-unknown-vs-plane.md`）：55 项 `GND_NEAR_*` 由平面证据补为 PASS（有效过孔同时接 L15 + L16）。
+
+剩下 5 项的判断：
+- `PORT1–4_VBUS_OUT_BULK`（4 项）：PSW.1 → 顶层 30 mil → USB-A 脚 1 → 底层 30 mil → 大电容，共 26 mm。换层靠的是连接器脚 1 的金属化孔：孔 0.7 mm（27.56 mil）、焊盘 1.3 mm。审计规则不会自动把连接器孔当成“两个并联专用过孔”，所以报 UNKNOWN。一个 0.7 mm 孔壁的载流能力高于两个 0.3 mm 过孔，单口 0.9–1.5 A 没有问题，**人工判定通过**。
+- `GND_PLANE_THERMAL_PORT_RETURN`（CHECK，USB5.A1 偏弱）：A1 是 USB-C 顶层 SMD GND 脚，经 10 mil 走线约 1.5 mm 到一个 GND 过孔，过孔离焊盘中心 1.27 mm，刚超过审计的 1 mm 统计半径。输入地电流主要走 B1、B12 两个金属化脚和外壳脚，这两个都接两层平面。final-13 也是同样的 CHECK。可接受；要消掉的话，把 A1 的回流过孔挪到 1 mm 以内。
 
 ## 豁免与已知限制
 
@@ -113,7 +141,7 @@ USB（`route-09/usb-layered-audit.json`）：
 3. **SSRX1 出脚 5 mil**：联合布线在焊盘处出线用 0.127 mm，0.8 mm 内回到 9.5 mil。final-13 也是这样，已接受。
 4. **CPSW“未布通”是审计假象**：
    - SES 会合并共线点，CIPS.1–CPSW.1 的 30 mil 线穿过 CPSW.1 焊盘中部时，审计看不到端点。
-   - 铜实际压在焊盘上，编辑器 DRC 也没有未连接报告。
+   - 铜实际压在焊盘上，编辑器 DRC 也没有未连接报告。原生快照审计里 `PORTk_VIN_*` 全部 PASS，证实了这一点。
 5. **LED2 一段 0.4 mil 手工微调**：
    - 编辑器把坐标取整到 0.1 mil，使 LED2 斜段离 U1.71–73 的焊盘尖只剩 5.9 mil（规则 6 mil）。
    - 已把这段沿两侧的直线段平移 0.42 mil，DRC 归零。
@@ -154,12 +182,16 @@ USB（`route-09/usb-layered-audit.json`）：
 - DRC 修正：`fix/plan-fix.json`、`fix/drc-gate.json`
 - 丝印：`silk/`（`labels-plan.json`、`silk_plan_local.json`、`silk-final-boxes.json`）
 - 最终：`final-01/`（保存、统计、截图、epro）
+- 原生快照复核：
+  - 抓取 `audit-config/build_native_capture.py`、`audit-config/native-capture.template.js` → `final-01/native/`；
+  - 电源审计 `final-01/power-audit-native/`；
+  - 平面审计 `final-01/gnd-plane-audit/`（含 `power-unknown-vs-plane.md`）。
 - 远端（10.129.150.205）：`C:\Users\administrator\fr-offload\` 已删除；删除前确认没有 java 和探针进程。
 
 ## 待办
 
-1. 抓一份编辑器快照，用 `--copper-source native` 重跑电源审计和 `gnd_plane_audit.py`，把 THT 孔壁和平面回流的 UNKNOWN 落实。抓取脚本 `build-final-native-capture.py` 目前写死在 PCB2 上，需要改成可传入文档参数。
-2. 把 `pcb_flow_silk` 的两个修正（板框中心和原点、底层位号）合回 MCP 仓库并补测试，同时让 `pcb_flow_stitch` 支持圆角板框。
+1. ~~抓编辑器快照，用原生铜皮重跑电源审计和 GND 平面审计~~：已完成，见“原生快照复核”。
+2. 把 `pcb_flow_silk` 的两个修正（板框中心和原点、底层位号）合回 MCP 仓库并补测试，同时让 `pcb_flow_stitch` 支持圆角板框。抓取模板的“最后一行没有 `|`”修正和文档 uuid 参数也一起合回。
 3. 对照 VL822 规格书确认 LEDk ↔ 下行口 k。
 4. 是否加安装孔，由你决定。
 5. 投板前人工过一遍：3V3 去耦 8 mil 段，以及 USB-C 区域的 HSD0 交叉。

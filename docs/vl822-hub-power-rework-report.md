@@ -1,20 +1,88 @@
 # VL822 hub：电源预布线与重新布线报告（2026-12-10）
 
-上一轮的布线和换料见 [vl822-hub-reroute-report.md](vl822-hub-reroute-report.md)。这一轮先把两路 TX4113 降压级、VBUS 主干和端口 VBUS 预布并锁定，再重新布线。
+上一轮的布线和换料见 [vl822-hub-reroute-report.md](vl822-hub-reroute-report.md)。这一轮做了两件事：
+1. 先把两路 TX4113 降压级、VBUS 主干和端口 VBUS 预布并锁定，再重新布线（full-route-09 / final-09）；
+2. 再按 final-09 审计的建议微调端口布局（CPSW、RIL*A），重做预布线，重新布线（full-route-13 / final-13，**当前版本**）。
 
 ## 结论
 
-- 共享工程（`24021a947c3c4abb87168c9975567fa9`，PCB2）已经换成新的布线并保存。流程和上一轮一样，全部走外层 MCP：
+- 共享工程（`24021a947c3c4abb87168c9975567fa9`，PCB2）当前是 final-13 的布线，已保存。流程和上一轮一样，全部走外层 MCP：
+  - `pcb_flow_apply_moves` 移动器件；
   - `pcb_flow_autoroute` 生成不导入的任务；
   - 跑两个独立审计，生成验证 sidecar；
   - `pcb_flow_import_routing`；
   - 重铺铜，跑 DRC，做受管 GND 缝合，保存，导出 epro。
-- 布线完整：0 未布通，20/20 对走联合布线，路由器 DRC 新增 0。编辑器 DRC 仍只有 HSD0 整网长度这一项豁免，从 27.8 mil 降到 23.6 mil。
-- 布后电源审计失败项从 46 降到 10，通过项从 65 增加到 87。剩下的 10 项里：
-  - 8 项是 4 个端口的 VIN_HF 和 ISET 超长，要靠调整布局解决，预布线解决不了；
-  - CV7 去耦路径超长；
-  - CV1 回流过孔：预布阶段没有合法位置，最后由 GND 缝合补上，但还没有重新审计。
-- **仍不能直接投板。** 端口那 8 项需要动布局（见“未完成”）。
+- 布线完整：0 未布通，20/20 对走联合布线，路由器 DRC 新增 0。USB 各项偏差和 final-09 完全相同。编辑器 DRC 只剩 HSD0 整网长度一项（23.6 mil），按豁免处理。
+- **布后电源审计已知失败项：route-03 46 项 → final-09 10 项 → final-13 0 项。** 通过 96 项，未知 56 项。这一轮用的是保存后重新抓取的编辑器快照，缝合孔已计入。
+- 未知项全部和 GND 平面/铺铜的证据有关（见“电源审计”）。审计不把铺铜轮廓当作连通的证据，所以这类项上一轮也是未知。投板前还需要人工看一下铺铜孤岛和热焊盘。
+
+## 端口布局微调（full-route-13）
+
+final-09 剩下的 8 项端口失败（4 个 VIN_HF、4 个 ISET）都是布局问题，所以这一轮先动布局，再重布。
+
+| 器件 | 移动 |
+|---|---|
+| CPSW1–4 | 放到 CIPSn 右侧 57.2 mil（约 1.45 mm），同一行、同一方向，不再隔着 CIPS 离 PSW.6 |
+| RIL1A–4A | 向 PSW.5 方向移 20 mil（约 0.51 mm） |
+
+移动前先离线核对焊盘间距（`power-rework/plan_moves.py`），再用 `pcb_flow_apply_moves` 应用（full-route-11）。移动会清掉走线、过孔和铺铜，所以接下来重做全部预布线，再重新布线。
+
+预布线相对 v6 的变化：
+- 加了 CIPS.1–CPSW.1 的 20 mil 直连（高频去耦）；
+- 加了 PSW.5–RIL*A.1 的 5 mil ISET 线（v9 起）：先竖直、再 45°，在焊盘下方 20 mil 处转成竖直进焊盘。第一版的斜线会擦到 RIL*A.2 的焊盘角，所以改成了这个走法；
+- CPSW1–4.2 各加一个 GND 过孔。
+
+| 版本 | 问题 | 处理 |
+|---|---|---|
+| v8 | VIN_HF 4 项和 CV7 都通过了；不含缝合孔时剩 4 项：PORT2/3_ISET（ISET 交给路由器，绕远了）、GND_NEAR_CV1.1、GND_NEAR_CV17.1 | v9 预布 ISET 线，给 CV17.1 加 GND 过孔 |
+| v9 | 给 CV17.1 加的 GND 过孔离 $1N5455 只有 1.4 mil，**$1N5458/$1N5455 联合布线 8 个种子全部失败** | v10 去掉这个过孔 |
+| v10 | 种子 4：0 未布通；不含缝合孔时剩 2 项（CV1.1、CV17.1 附近没有 GND 过孔） | 选作最终版；这两个孔交给布线后的 GND 缝合 |
+
+教训和 v3 的 CV1.1 一样：**差分对出线走廊上不能预放 GND 过孔。** 这类回流过孔应该等布线完成后，由缝合器在空位上补。
+
+## 最终结果（full-route-13 / final-13）
+
+| 项目 | 结果 |
+|---|---|
+| 预布线 | v10：151 段、78 个过孔；布线后 296/296 段原样保留 |
+| 布线任务 | full-route-13，种子 4，单核 139.5 s，0 未布通，203 个过孔 |
+| 联合布线 | 20/20 对 |
+| 路由器物理 DRC | 与输入基线相同（4 个 NPTH 外扩），新增 0 |
+| SS 段偏差（预算 0.127 mm） | 最大 0.092 mm |
+| TX 通道（预算 0.127 mm） | 0.083 / 0.049 / 0.116 / 0.004 / 0.074 mm |
+| USB2（预算 0.254 mm） | 最大 0.109 mm |
+| HSD0 分叉（预算 1.27 mm） | A 0.596 mm，B 0.606 mm；每条腿 2 次换层 |
+| 独立审计 | USB 分层审计全部通过；布线审计 0 未布通、0 悬空。唯一不通过的仍是已知的 `all_pair_total_via_counts_equal` |
+| 编辑器导入 | 写入 1345 段 / 203 孔；清除校验 residual 0；新增违规 0 |
+| 铺铜 | GND L15/L16 重建并填充 |
+| GND 缝合 | 7 孔 + 8 段（含 CV1、CV17 附近的孔）；缝合前后几何 DRC 0、连接错误 0 |
+| 编辑器 DRC | 1 项（HSD0 整网长度 23.6 mil，豁免） |
+| 保存 / 导出 | 已保存，1353 段、210 孔、总长 2452.6 mm；epro 已导出 |
+
+## 电源审计
+
+final-13 的审计用保存后重新抓取的编辑器快照（`--native`），缝合孔已计入。前两列只在 SES 上跑，不含缝合孔。
+
+| | route-03 | final-09（SES） | final-13（快照） |
+|---|---:|---:|---:|
+| 已知失败 | 46 | 10 | **0** |
+| 通过 | 65 | 87 | 96 |
+| 未知 | — | 55 | 56 |
+
+上一轮剩下的几项：
+
+| 检查 | final-09 | final-13 | 上限 |
+|---|---|---|---|
+| PORT1–4_VIN_HF | 6.23–8.7 mm | 2.72 mm | 5.5 mm |
+| PORT1–4_ISET | 6.22 mm | 5.71 mm | 6.0 mm |
+| DECAP_CV7 | 8.74 mm，3 孔 | 2.93 mm | 4.5 mm |
+| DECAP_CV4 | — | 2.68 mm | — |
+| GND_NEAR_CV1.1 / CV17.1 | 0.64 mm（CV1.1） | 局部铜皮通过：边距 0.19 / 0.18 mm，连线 0.23 / 0.21 mm | 0.5 mm |
+
+56 项未知的分布：
+- 51 项 GND_NEAR 的局部铜皮已经通过，只差“铺铜回填后的孤岛和热焊盘连通”这一条证据；
+- 4 项附近没有可证明的同层 GND 过孔；
+- 1 项是端口 GND 平面回流和热焊盘检查。
 
 ## 做法
 
@@ -31,7 +99,7 @@
    - 一共跑了 13 批、约 90 次布线。
 4. **最终任务在本地 MCP 上重跑**：同一个 DSN（SHA 一致），同样的参数，种子 3。本地输出与远端逐段一致：561 段、202 个过孔。
 
-## 预布线内容（最终版 v6）
+## 预布线内容（full-route-09 的 v6）
 
 | 部分 | 内容 |
 |---|---|
@@ -45,7 +113,7 @@
 
 合计 139 段走线、74 个过孔。布线后 268/268 段、74/74 个过孔原样保留。
 
-## 迭代中发现的问题
+## v1–v7 迭代中发现的问题
 
 | 版本 | 问题 | 处理 |
 |---|---|---|
@@ -61,7 +129,7 @@
 - 把 LED、USBOC 网络加进 `priority_net_classes`：在 v5 上反而更差；
 - 加大到 60 轮、停滞上限 25：最好也剩 1 条。
 
-## 最终结果
+## full-route-09 结果（已被 final-13 取代）
 
 | 项目 | 结果 |
 |---|---|
@@ -77,7 +145,7 @@
 | 编辑器 DRC | 1 项（HSD0 整网长度 23.6 mil，豁免） |
 | 保存 / 导出 | 已保存；epro 已导出 |
 
-## 电源审计对比（在 SES 上跑，不含缝合孔）
+### final-09 电源审计（在 SES 上跑，不含缝合孔）
 
 | | route-03 | 本轮 |
 |---|---:|---:|
@@ -98,12 +166,9 @@
 
 ## 未完成，需要你处理或决定
 
-1. **端口布局微调（投板前建议做）**：
-   - 把 CPSW 移到 PSW.6 旁边，不要让 CIPS 夹在中间；或者和 CIPS 换位置，前提是重新核对 VIN_BULK 的 2 mm 上限；
-   - 把 RIL*A 往 PSW.5 方向挪约 0.3 mm。
-   这两处改完，8 项超长都能消掉。
-2. **CV7**：可以把 CV7 往 U1.36 挪一点，或者放宽它的 4.5 mm 上限。
-3. **E: 盘**：15:18 掉线时系统报过 NTFS 事务日志无法刷新。建议跑一次 `chkdsk E: /scan`。运行目录的文件我抽查过，都完好。
+1. **GND 平面证据**：56 项未知需要人工看一下编辑器里的铺铜孤岛和热焊盘，或者在审计里接入铺铜回填后的连通数据。
+2. **HSD0 整网长度 DRC**（23.6 mil）：仍按豁免处理。
+3. **E: 盘**：15:18 掉线时系统报过 NTFS 事务日志无法刷新。建议跑一次 `chkdsk E: /scan`。
 4. 上一份报告里的这几项仍然有效：
    - 立创商城库存刷新；
    - MCP worktree 合并主线：本轮新增提交 `4160cb7`；
@@ -113,12 +178,21 @@
 
 `runs/` 下的路径都相对于 `E:/HomeProject/free-router/runs/usb3-hub-20261209/`，该目录不进 Git。
 
-- 最终工程：`final-09/USB3-Hub-power-rework-09.epro`（SHA-256 `e8287911…4c196398`）
-- 截图：`final-09/img/final-full.png`、`final-copper-no-top-silk.png`（编辑器当前视口）
-- 布线任务：`full-route-09/work/backups/2026-12-10T07-39-03-303Z-844340c5/route-job.json`（SHA-256 `88250160…3c531109`）
-- 审计与 sidecar：`full-route-09/independent-usb-layered-audit.json`、`independent-route-audit.json`、`route-validation.json`（SHA-256 `69b1c464…f226da`）
-- 电源审计：`power-rework/remote-r09/v6s3/power-audit/power-audit.md`
-- 预布线：`power-rework/prewires-v6.json`；生成脚本 `power-rework/build_prewires.py`、`add_gnd_vias.py`
-- 缝合证据：`stitch-09/apply-01/`，事务 `389a52e6-6787-4316-bd2a-e6efe98952ea`
-- DRC 与保存：`final-09/drc-gate.json`、`final-09/save.json`
-- MCP 改动：`D:\HomeProject\mcp-wt\usb-hub-validation` 的 `4160cb7`（`dsn_prep.py` 预布线，测试 202/202）
+当前版本（final-13）：
+- 最终工程：`final-13/USB3-Hub-power-rework-13.epro`（SHA-256 `154b0aa2…b2617f64`）
+- 截图：`final-13/img/`
+- 布局移动：`power-rework/moves-port.json`（`plan_moves.py` 生成），应用计划 `run-full-route-11-moves-mcp.json`
+- 预布线：`power-rework/prewires-v10g.json`（SHA-256 `86a097cb…d0ee7f`）；生成脚本 `power-rework/build_prewires.py`、`add_gnd_vias.py`、`check_guides.py`
+- 布线任务：`full-route-13/work/backups/2026-12-10T09-11-49-053Z-909f586a/route-job.json`（SHA-256 `c9e7d9fe…79ec`）
+- 审计与 sidecar：`full-route-13/independent-usb-layered-audit.json`、`independent-route-audit.json`、`route-validation.json`（SHA-256 `737e6958…ecfdddc`）
+- 缝合证据：`stitch-13/apply-01/`，事务 `ee322390-5185-4e26-a49b-de7550b635bd`
+- DRC、保存、统计：`final-13/drc-gate.json`、`save.json`、`metrics.json`
+- 电源审计：`final-13/power-audit/power-audit.md`；编辑器快照 `final-13/power-audit-native-snapshot.json`
+
+上一版（final-09）：
+- 工程 `final-09/USB3-Hub-power-rework-09.epro`（SHA-256 `e8287911…4c196398`）
+- 布线任务 `full-route-09/work/backups/2026-12-10T07-39-03-303Z-844340c5/route-job.json`
+- 预布线 `power-rework/prewires-v6.json`；缝合 `stitch-09/apply-01/`（事务 `389a52e6-6787-4316-bd2a-e6efe98952ea`）
+- 电源审计 `power-rework/remote-r09/v6s3/power-audit/power-audit.md`
+
+MCP 改动：`D:\HomeProject\mcp-wt\usb-hub-validation` 的 `4160cb7`（`dsn_prep.py` 预布线，测试 202/202）。这一轮没有新的 MCP 改动。

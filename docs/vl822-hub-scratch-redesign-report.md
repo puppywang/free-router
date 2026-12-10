@@ -1,0 +1,165 @@
+# VL822 hub：从头重新布板报告（2026-12-10 ~ 12-11）
+
+前两轮（[reroute](vl822-hub-reroute-report.md)、[power-rework](vl822-hub-power-rework-report.md)）是在原板布局上修补。这一轮按要求**从头布板**：原板只作参考，不照搬坐标、走线和丝印。外形、尺寸、连接器排布全部自由，做在同一工程里新建的 PCB 上。
+
+## 结论
+
+- 新板是工程 `24021a947c3c4abb87168c9975567fa9` 里的 **PCB2_1**（uuid `bbfbad6c5f95d054`，板名“输入typeC版本_1”），已保存。PCB2（final-13）没有动，仍可对比。
+- 板子 90 × 53 mm，4 层，圆角 2 mm。Inner1、Inner2 两层都是整片 GND，重铺后各只有 1 个铜岛。
+- 布线完整：
+  - 1104 段、162 孔、总长 2018 mm，0 未布通；
+  - 路由器零窄化回退：没有 5.9 mil 线，也没有细线；
+  - 225/225 段预布线、109/109 个预布过孔原样保留。
+- **编辑器 DRC 只剩 1 项**，就是豁免的 HSD0 整网长度差（47.7 mil）。
+- USB 审计：20 对、21 组端点比较全部连通，5 路 TX 通道全过。唯一不过的是豁免的 HSD0 B 分支（见“豁免与已知限制”）。
+- 布后电源审计：**FAIL 5、PASS 61、UNKNOWN 86**。
+  - 5 项 FAIL 都是 3V3 去耦电容出引脚时的 8 mil 窄段，这是取舍后有意保留的。
+  - route-05 时有 38 项 FAIL。
+  - UNKNOWN 全部是“只凭 SES 无法证明”的项：THT 孔壁、平面回流、电流分配，详见下文。
+- 丝印全部是我们自己的：
+  - 端口号 P1–P4、LED 编号 1–4、输入标注 `5V IN USB-C`、板名 `VL822 USB 5Gbps 4-Port Hub`、版本 `Rev A  2026-12`；
+  - 70 个位号全部摆放，其中 40 个在底层丝印；
+  - 独立复核：压焊盘、互相重叠、出板边都是 0。
+- 已导出 `final-01/VL822-Hub-scratch-final-01.epro`（SHA-256 `a70aabc8…6dea211`）。
+
+## 布局（我们自己的拓扑）
+
+布局从 VL822 的引脚分面出发，没有参考原板坐标。脚本是 `design/place.py`，输出 `placement.json`。
+
+- **端口**：4 个 USB-A 排在上边沿，间距 20 mm，端口 1 在最右。U1 旋转 −135°，引脚分面和端口对应：
+  - L 面 → 端口 1、2；
+  - B 面 → 端口 3、4；
+  - R 面 → 上行口；
+  - T 面 → LED 和配置脚。
+- **上行**：USB-C（USB5）放在下边沿，位于 U1 的 R 面正下方。HSD0 和 SSRX0/SSTX0 直接从 R 面下来。
+- **端口电源**：每个口的电源开关（PSW、CIPS/CPSW、REN、RIL）放在底层，位于 USB-A 前端下方。大电容放在连接器后面的顶层，并且放在避开本口 SS 走线的那一侧。
+- **两路降压（TX4113）**：放在右下角 T 面一侧，这一侧没有 SuperSpeed。VIN 小电容、自举电容、电感、输出电容、FB 分压都紧贴芯片。
+- **U1 供电**：
+  - VCC_1V 每个引脚经一个“内圈过孔”下到底层。内圈过孔在 EP 和焊盘圈之间，r = 144.3 mil。
+  - 底层有一圈 60 mil 的 1V 环，8 颗去耦电容放在芯片正下方，4 颗放在对角。
+  - VCC_3V3 引脚向外出线到各自的电容。
+- **状态 LED**：竖排在右边沿，LEDk 由 U1 的 LEDk 脚驱动，对应端口 k。
+- 离线检查 `design/check.py`：焊盘间距、本体重叠、板边距离全部为 0 问题。
+
+## 预布线（`design/build_prewires.py` → `prewires.json`，以 protect 方式锁定）
+
+| 区 | 内容 |
+|---|---|
+| A U1 核心 | 1V 引脚 → 内圈过孔（7 mil，30.9 mil 长）；EP 3×3 GND 过孔；底层 1V 环；电容和内圈过孔到环中心线的 20 mil 辐条；对角电容；COP1 输出板 → 4 孔过孔组 → 1V 主干进环 |
+| B 降压 | VIN 岛和 VIN 过孔对；PW.5→CBP、PW.6→L、CBST.SW→PW.6 都走直线；FB 两支从 PW.3 直接出发；电感到 COPA、COPB 各一根 50 mil 直线；Kelvin 取样从输出电容取 |
+| C 5V | USB-C VBUS：A4↔B9、A9↔B4 互连；B 脚 20 mil 只走出引脚的 25 mil，之后 36 mil；底层母排 → 70 mil 主干 → 右边沿 80 mil → 上边沿母线 → 每口下拉到 CIPS/CPSW/PSW.VIN |
+| D 端口 VOUT | PSW.VOUT 走底层直到 USB 脚 1 和 C2k；顶层一条带从脚 1 接到大电容 |
+| E GND 回流 | 所有小 GND 焊盘旁边各放一个固定过孔（自动找位，间距 ≥ 8 mil），**不再有路由器放的盘中孔**；大电容 GND 在焊盘轴线上放一个孔、两侧各一个 |
+| F 3V3 去耦 | U1 的 5 个 VCC_3V3 引脚各自走到对应电容（CV13–17），2.2–2.6 mm；路径避开 route-05 已知可行的高速出线走廊 |
+
+## 迭代过程
+
+| 轮次 | 变化 | 结果 |
+|---|---|---|
+| route-03 | v2 预布线（环辐条），种子 7 | 首次导入；电源审计未跑 |
+| route-04/05 | v3/v4：给小 GND 焊盘加固定回流过孔 | 盘中孔清零；**电源审计 38 项 FAIL** |
+| route-06 | v5：降压直线化、VBUS 加宽、3V3 去耦直连等；CBP1/2 向 PW.5 移 7 mil | 3V3 过孔堵住了 HSD2/HSD3/SSRX2 的扇出，1 处未布通 |
+| route-07 | v5b：3V3 去耦路径避让已知高速走廊 | FAIL 降到 12；但种子 7 出现窄化回退 |
+| route-08 | v5c：大电容 GND 孔放到轴线上；内圈辐条 18 → 20 mil | 无窄化，但 HSD3 两根线的换层数不一致 |
+| explore-08 | route-08 DSN 上远端扫 24 个种子 | 只有种子 16 全部过检 |
+| **route-09** | 本地用种子 16 重跑（SES 与远端逐字节一致）后导入 | **当前版本** |
+
+扫种子用 `rank_sweep.py`，标准和 `audit_run.py` 一样。出现以下任何一项就淘汰：预布线丢失、5.906 mil 窄化、细线、未布通、除 HSD0-B 外的 USB 不过。
+
+## 审计结果（route-09）
+
+USB（`route-09/usb-layered-audit.json`）：
+
+| 端口 | usb2 偏差 / 预算 | SS RX 偏差 | TX（电容前 / 后） |
+|---|---|---|---|
+| USB0 上行 | A 0.261 / 1.27 mm；B 见豁免 | 0.113 / 0.127 | 0.002 / 0.032 |
+| USB1 | 0.110 / 0.254 | 0.035 | 0.000 / 0.002 |
+| USB2 | 0.050 / 0.254 | 0.001 | 0.042 / 0.002 |
+| USB3 | 0.000 / 0.254 | 0.048 | 0.001 / 0.002 |
+| USB4 | 0.002 / 0.254 | 0.113 | 0.059 / 0.002 |
+
+布后电源审计（`postroute_power_audit.py --copper-source ses`）：
+
+- 配置：`audit-config/power-audit-config-scratch.json`。门限和 final-13 相同。去耦电容对应的引脚改用本板自己的分配（就近同网 U1 脚），原映射保留在 `cv_mapping_final13`。
+- 降压各项都 PASS（route-05 时 SW、BOOT、FB、OUT_B 等 9 项是 FAIL）：
+  - SW 3.02 mm（门限 ≤ 3.3）；
+  - BOOT_SW 1.75 mm；
+  - FB 2.05 / 2.3 mm；
+  - 电感到两颗输出电容 2.5 mm、50 mil。
+- 端口 ISET、EN 全部 PASS；1V 去耦 CV1–12 全部 PASS。
+- 5 项 FAIL：CV13–17 出引脚的 8 mil 段连续 1.2–2.2 mm，超过 0.8 mm 的窄段上限。原因见下一节。
+- 86 项 UNKNOWN 分三类：
+  - 55 项是 GND 平面回流证据，铺铜不在 SES 里；
+  - VBUS 链经过 THT 脚（USB-A 脚 1、USB-C B4/B9），只凭 SES 无法证明孔壁导通；
+  - 电流分配、镀层、温度等需要实测的假设。
+
+  final-13 是用编辑器快照补齐这类证据的。本板还没做这一步，见待办。
+
+其他检查：
+- GND 回流：所有被检小焊盘都有 ≤ 61 mil 的回流过孔，没有盘中孔。大电容 GND 焊盘中心到过孔 86 mil：焊盘本身 3.5 mm 长，孔离焊盘边 8 mil。
+- 铺铜：两层 GND 重铺后各 1 个铜岛。
+
+## 豁免与已知限制
+
+1. **HSD0 B 分支（用户批准的豁免）**：
+   - Type-C 正反插的 D+/D− 交叉只用 1 个过孔完成：HSD0+ 经底层到 B6，HSD0− 在顶层直接把 A7 连到 B7。
+   - 审计按“每过一次孔记 1.6 mm”计算，得到 3.459 mm；平面长度差只有 0.26 mm。
+   - 编辑器整网长度差 47.7 mil 也来自这里。
+   - 要在门限内做到两根线换层数相同，得多打几个孔或绕长路，代价更大。因此本板去掉了 `route_validation` 门（原策略存档在 `route/route-validation-policy-removed.json`，审计时仍按完整策略检查并报出）。
+2. **3V3 去耦电容出线 8 mil**：
+   - 0.4 mm 引脚间距下，相邻脚（HSD2±、HSD3±、SSRX2±、SSTX3 电容网等）的出线和它平行走 1–2 mm。20 mil 线放不下，过孔也只能放在这段之后。
+   - 路径从 route-05 的 5.6–10.2 mm（路由器自己走的树形）缩短到 2.2–2.6 mm，过孔后底层 20 mil。
+   - VCC_3V3 网络规则保持 8 mil，原因同上。
+3. **SSRX1 出脚 5 mil**：联合布线在焊盘处出线用 0.127 mm，0.8 mm 内回到 9.5 mil。final-13 也是这样，已接受。
+4. **CPSW“未布通”是审计假象**：
+   - SES 会合并共线点，CIPS.1–CPSW.1 的 30 mil 线穿过 CPSW.1 焊盘中部时，审计看不到端点。
+   - 铜实际压在焊盘上，编辑器 DRC 也没有未连接报告。
+5. **LED2 一段 0.4 mil 手工微调**：
+   - 编辑器把坐标取整到 0.1 mil，使 LED2 斜段离 U1.71–73 的焊盘尖只剩 5.9 mil（规则 6 mil）。
+   - 已把这段沿两侧的直线段平移 0.42 mil，DRC 归零。
+   - 这一处和 SES 有 < 1 mil 的差异。
+6. **LED 对应关系**：按网名认定 U1 的 LEDk 脚对应下行口 k，丝印也这样标（LED k ↔ Pk）。没有对照 VL822 规格书确认。
+7. **没有安装孔**：外形自由，这一版没加。需要的话四角有空间放 M2/M3，加孔要重跑放置检查。
+8. **`pcb_flow_stitch` 不支持圆角外形**：报“需要一个明确支持的闭合板框”。GND 缝合改用预布线 E 区的固定过孔代替。
+
+## 丝印
+
+- **自有字串**（`silk/plan_labels.py` 找空位，`pcb_PrimitiveString.create`，图层 3，居中对齐）：
+  - 端口号 P1–P4 在 USB-A 下方；
+  - LED 编号 1–4 在每颗 LED 的同一行；LED1 那一行有大电容的 GND 孔，所以编号左移了 60 mil；
+  - `5V IN USB-C` 在 USB-C 左侧；
+  - 板名和版本在左下。
+- **位号**：MCP 的 `pcb_flow_silk` 在这块板上有两个问题，所以位号是用本地修正版 `silk/silk_placer_local.py` 摆的，再用 `eda_call` 应用：
+  1. 它假设编辑器原点在板中心。DSN 焊盘被减去板框中心，板边界按 ±half 判断。本板原点在左下角，结果右半边的位号全部判为失败，焊盘对照也错位。
+  2. 它把所有位号都当成顶层丝印。底面器件的位号在底层丝印上、镜像、锚点在右下角，需要用底层焊盘、底面本体和 maxX 锚点。
+
+  这两处修正还没合回 MCP 仓库（见待办）。
+- 复核：`silk/verify_silk.py` 用实际包围盒对照本板焊盘几何（顶、底、THT 分开），81 个标签全部 0 问题。
+- 截图（编辑器视口，整板）：`final-01/img/scratch-final-full.png`、`scratch-final-no-top-silk.png`、`scratch-final-bottom.png`。
+
+## 文件与复现（运行目录 `runs/usb3-hub-scratch-20261210/`）
+
+- 布局：`design/place.py` → `placement.json`（上一版 `placement-v1.json`）；检查：`design/check.py --wires prewires.json`
+- 预布线：`design/build_prewires.py` → `prewires.json`；各版本 `route/prewires-v1 … v5c.json`
+- 布线：
+  - `route-09/plan.json`（种子 16）；
+  - 任务 `route/work/backups/2026-12-10T15-56-26-381Z-670f0cdc/route-job.json`（SHA-256 `0071dc91…600666848`）；
+  - 导入 `route-09/plan-import.json`。
+- 扫种子：`explore-08/jobs.json`、`rank.json`；脚本 `rank_sweep.py`
+- 审计：
+  - `audit_run.py route-09`；
+  - `route-09/power-audit/`；
+  - `route-09/gnd-return.json`；
+  - `audit-config/power-audit-config-scratch.json`。
+- DRC 修正：`fix/plan-fix.json`、`fix/drc-gate.json`
+- 丝印：`silk/`（`labels-plan.json`、`silk_plan_local.json`、`silk-final-boxes.json`）
+- 最终：`final-01/`（保存、统计、截图、epro）
+- 远端（10.129.150.205）：`C:\Users\administrator\fr-offload\` 已删除；删除前确认没有 java 和探针进程。
+
+## 待办
+
+1. 抓一份编辑器快照，用 `--copper-source native` 重跑电源审计和 `gnd_plane_audit.py`，把 THT 孔壁和平面回流的 UNKNOWN 落实。抓取脚本 `build-final-native-capture.py` 目前写死在 PCB2 上，需要改成可传入文档参数。
+2. 把 `pcb_flow_silk` 的两个修正（板框中心和原点、底层位号）合回 MCP 仓库并补测试，同时让 `pcb_flow_stitch` 支持圆角板框。
+3. 对照 VL822 规格书确认 LEDk ↔ 下行口 k。
+4. 是否加安装孔，由你决定。
+5. 投板前人工过一遍：3V3 去耦 8 mil 段，以及 USB-C 区域的 HSD0 交叉。

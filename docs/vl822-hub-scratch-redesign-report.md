@@ -15,7 +15,7 @@
 - 布后电源审计（编辑器原生铜皮）：**FAIL 5、PASS 87、UNKNOWN 60**。
   - 5 项 FAIL 都是 3V3 去耦电容出引脚时的 8 mil 窄段，这是取舍后有意保留的。
   - route-05 时有 38 项 FAIL。
-  - 60 项 UNKNOWN 里 55 项由 GND 平面审计补证为 PASS；4 项是端口大电容经 USB-A 脚 1 的 0.7 mm 金属化孔换层，人工判定可接受；1 项是 USB-C A1 的 GND 回流偏弱（CHECK，final-13 同样如此）。详见“原生快照复核”。
+  - 60 项 UNKNOWN 里 55 项由 GND 平面审计补证为 PASS；4 项是端口大电容经 USB-A 脚 1 的 0.7 mm 金属化孔换层，人工判定可接受；1 项是 USB-C A1 的 GND 回流偏弱（CHECK，final-13 同样如此），12-11 已补线修复。详见“原生快照复核”。
 - GND 平面审计：Inner1、Inner2 各 1 个外环、0 个浮岛；87 个 GND 过孔和 22 个金属化 GND 焊盘都同时接到两层平面；GND 是一个连通组（282 个节点）。
 - 丝印全部是我们自己的：
   - 端口号 P1–P4、LED 编号 1–4、输入标注 `5V IN USB-C`、板名 `VL822 USB 5Gbps 4-Port Hub`、版本 `Rev A  2026-12`；
@@ -24,6 +24,7 @@
 - 已导出 `final-01/VL822-Hub-scratch-final-01.epro`（SHA-256 `a70aabc8…6dea211`）。
 - 12-11 追加了 3 个 M3 安装孔（3.2 mm 非金属化，都在板子左侧，见“安装孔”）并已保存；`5V IN USB-C` 挪到了 USB-C 右侧。加孔后编辑器 DRC 仍只有 HSD0 一项，两层 GND 铺铜仍各 1 块。final-01 的 epro 是加孔前的版本。加孔、换料后的版本导出为 `final-02/VL822-Hub-scratch-final-02.epro`（SHA-256 `4c7dbb22…8b40e16b1`，987 747 字节；PCB2_1 在包内的 uuid 是 `8a070a2b…`），已核对含 H1–H3、`SHARED 5V`，以及新换的 4 颗 15k 和 4 颗 330 Ω。第一次导出失败，是因为 easyeda MCP 对编辑器标签页的调试租约（默认 600 秒）还没过期，导出脚本 `editor-task.mjs` 连不上；等 MCP 空闲超过租约时间再跑就成功了。
 - 12-11 为支持 1.5 A 快充，把 CH217K 的 Rset 从 59 kΩ 改到 30.33 kΩ（RILkA 22k→15k、RILkB 22k→330 Ω，同封装、库存料），限流 1.7–2.4 A；加了丝印 `SHARED 5V`。同步后 129 个器件的位置、封装、焊盘网络、位号丝印都没变，DRC 仍只有 HSD0 一项。快充还取决于 VL822 默认固件，要打样实测（见“端口电源开关 CH217K”）。
+- 12-11 修复 USB5.A1 回流偏弱：顶层加一段 10 mil GND 线，从 A1 焊盘中心 (1473.4, 338) 直连正上方的 B12 金属化 GND 脚 (1471.4, 290.4)。B12 两层平面都接，所以 A1 到平面的回流距离从约 1.3 mm 缩到 0.5 mm 以内，不用加过孔。新线离 A2（SSTX0+）焊盘角约 9.9 mil，离 B11（SSRX0+）约 15 mil。重铺铜后两层 GND 各 1 块，DRC 仍只有 HSD0 一项，已保存。导出为 `final-03/VL822-Hub-scratch-final-03.epro`（SHA-256 `d716fc90…c027512d`，987 775 字节；已核对包内含这段新线）。
 
 ## 布局（我们自己的拓扑）
 
@@ -127,7 +128,7 @@ GND 平面审计（`final-01/gnd-plane-audit/`）：
 
 剩下 5 项的判断：
 - `PORT1–4_VBUS_OUT_BULK`（4 项）：PSW.1 → 顶层 30 mil → USB-A 脚 1 → 底层 30 mil → 大电容，共 26 mm。换层靠的是连接器脚 1 的金属化孔：孔 0.7 mm（27.56 mil）、焊盘 1.3 mm。审计规则不会自动把连接器孔当成“两个并联专用过孔”，所以报 UNKNOWN。一个 0.7 mm 孔壁的载流能力高于两个 0.3 mm 过孔，单口 0.9–1.5 A 没有问题，**人工判定通过**。
-- `GND_PLANE_THERMAL_PORT_RETURN`（CHECK，USB5.A1 偏弱）：A1 是 USB-C 顶层 SMD GND 脚，经 10 mil 走线约 1.5 mm 到一个 GND 过孔，过孔离焊盘中心 1.27 mm，刚超过审计的 1 mm 统计半径。输入地电流主要走 B1、B12 两个金属化脚和外壳脚，这两个都接两层平面。final-13 也是同样的 CHECK。可接受；要消掉的话，把 A1 的回流过孔挪到 1 mm 以内。
+- `GND_PLANE_THERMAL_PORT_RETURN`（CHECK，USB5.A1 偏弱）：A1 是 USB-C 顶层 SMD GND 脚，经 10 mil 走线约 1.5 mm 到一个 GND 过孔，过孔离焊盘中心 1.27 mm，刚超过审计的 1 mm 统计半径。输入地电流主要走 B1、B12 两个金属化脚和外壳脚，这两个都接两层平面。final-13 也是同样的 CHECK。可接受；要消掉的话，把 A1 的回流过孔挪到 1 mm 以内。**12-11 已修复**：顶层加 10 mil 线把 A1 直连 B12（金属化 GND 脚，距 A1 焊盘下沿约 0.47 mm），见“结论”。
 
 ## 豁免与已知限制
 
@@ -226,7 +227,7 @@ GND 平面审计（`final-01/gnd-plane-audit/`）：
 | 过流上报 | FLAG# 开漏，RUP 4.7k 上拉到 3V3 | 开漏，低有效；故障后 4–11 ms 才输出（去抖） | 一致 |
 | 限流 | 现在 Rset = RILkA + B + C = 15k + 330 Ω + 15k = 30.33 kΩ（原为 22k + 22k + 15k = 59 kΩ） | Iset = 60K / Rset，Rset ≥ 22K，CH217K 适用 400 mA–2.7 A；Rset = 30K 时 1.7 / 2.0 / 2.4 A | 现在典型约 **1.98 A**，最小约 1.7 A（原 59 kΩ 时约 1.02 A） |
 | 输入电容 | CIPSk 22 µF + CPSWk 100 nF | 建议 ≥ 10 µF | 满足 |
-| 输出电容 | Ck 100 µF + 100 nF | 应用图 120 µF（参考 USB 规范），非 USB 应用可低到 10 µF | 略低于应用图 |
+| 输出电容 | Ck 100 µF + 100 nF | 应用图 120 µF（参考 USB 规范），非 USB 应用可低到 10 µF | 略低于应用图；12-11 决定保留 100 µF |
 | 保护 | — | 短路恒流约为 Iset 的 40–65%；过温 145 °C 关断，K 型降到 130 °C 后自动恢复；关断时 VOUT 有放电管 | — |
 
 **限流点的容差**：手册只给了 Rset = 30K 时 Iset 为 1.7 / 2.0 / 2.4 A（最小 / 典型 / 最大），即 −15% / +20%。按同一比例推到 59 kΩ，约为 0.86–1.22 A。最小值 0.86 A 略低于 USB 3.x 每口 900 mA 的额定值；这是按比例推算的，手册没有直接给出这个阻值下的容差。
@@ -259,7 +260,7 @@ GND 平面审计（`final-01/gnd-plane-audit/`）：
   - `audit-config/power-audit-config-scratch.json`。
 - DRC 修正：`fix/plan-fix.json`、`fix/drc-gate.json`
 - 丝印：`silk/`（`labels-plan.json`、`silk_plan_local.json`、`silk-final-boxes.json`）
-- 最终：`final-01/`（保存、统计、截图、epro）
+- 最终：`final-01/`（保存、统计、截图、epro）；`final-02/`、`final-03/`（后续修改的 epro 与导出计划）
 - 原生快照复核：
   - 抓取 `audit-config/build_native_capture.py`、`audit-config/native-capture.template.js` → `final-01/native/`；
   - 电源审计 `final-01/power-audit-native/`；
@@ -269,7 +270,7 @@ GND 平面审计（`final-01/gnd-plane-audit/`）：
 ## 待办
 
 1. ~~抓编辑器快照，用原生铜皮重跑电源审计和 GND 平面审计~~：已完成，见“原生快照复核”。
-2. ~~MCP 修正~~：已提交到 MCP worktree `D:/HomeProject/mcp-wt/usb-hub-validation` 的 `usb-hub-validation` 分支。12-11 以 `--no-ff` 合进 MCP main（合并提交 `a74b9e1`，无冲突，合并后单元测试 204/204），没有推送。
+2. ~~MCP 修正~~：已提交到 MCP worktree `D:/HomeProject/mcp-wt/usb-hub-validation` 的 `usb-hub-validation` 分支。12-11 以 `--no-ff` 合进 MCP main（合并提交 `a74b9e1`，无冲突，合并后单元测试 204/204），已推送到 `puppywang/easyeda-all-in-one-mcp` main。
    - `09ffb3a` silk：
      - 焊盘坐标按 floorplan 的 `dsn_offset_x/y` 换算成编辑器坐标；
      - 板边按 DSN 板框多边形判断，圆角、倒角都算对；
@@ -281,8 +282,9 @@ GND 平面审计（`final-01/gnd-plane-audit/`）：
    - 抓取模板不需要合：MCP 自己的源码解析器本来就兼容最后一行没有 `|`。出问题的模板和审计脚本都在被 git 忽略的 `runs/` 下，不在任何仓库里。
 3. ~~对照 VL822 规格书确认 LEDk ↔ 下行口 k~~：已确认一致，见“豁免与已知限制”第 6 条。
 4. ~~是否加安装孔~~：已加左侧 3 个 M3（见“安装孔”）。如果以后要四角固定，需要改右边沿的 VBUS 主干并重新布线。
-5. 投板前人工过一遍：3V3 去耦 8 mil 段，以及 USB-C 区域的 HSD0 交叉。
+5. 投板前人工过一遍：3V3 去耦 8 mil 段（CV13–17），以及 USB-C 区域的 HSD0 交叉。12-11 由你自己人工检查。
 6. ~~CH217K 限流点~~：已改为 30.33 kΩ（1.7–2.4 A），以支持 1.5 A 快充。
+7. ~~每口输出电容 100 µF 还是按手册应用图加到 120 µF~~：12-11 决定保留 100 µF。
 8. 打样后实测快充：用手机加 USB 电流表测默认固件下各口能拿到的电流；拿不到 1.5 A 就在下一版加 SPI Flash 并配置固件。
 9. 12-11 同步原理图时，旧版 MCP 服务（合并前启动）误打开了 PCB1 并重新保存了一次。和 final-01 epro 里的 PCB1 逐项比对过（85 个器件、311 个焊盘网络、425 个过孔、343 段走线），没有实际改动。以后合并 MCP 之后要先重连服务。
-7. 每口输出电容是 100 µF，手册应用图是 120 µF。保持现状还是加容，由你决定。
+10. ~~USB5.A1 GND 回流偏弱~~：12-11 已补 A1→B12 顶层短线。

@@ -611,7 +611,7 @@ def _split_at_tees(segs, vias) -> list:
         ts = [0.0] + sorted(set(round(t, 6) for t in cuts.get(i, []))) + [1.0]
         for a, b in zip(ts, ts[1:]):
             out.append(Seg(s.net, s.layer, s.x1 + a * (s.x2 - s.x1), s.y1 + a * (s.y2 - s.y1),
-                           s.x1 + b * (s.x2 - s.x1), s.y1 + b * (s.y2 - s.y1), s.w))
+                           s.x1 + b * (s.x2 - s.x1), s.y1 + b * (s.y2 - s.y1), s.w, s.arc, s.scale))
     return out
 
 

@@ -127,10 +127,67 @@ class Seg:
     x2: float
     y2: float
     w: float
+    # Index into Board.arcs when this chord is part of a discretized arc track; -1 for a straight track.
+    arc: int = -1
+    # Copper length per unit of chord length: arc length / chord length for an arc's chords, so that
+    # lengths and pair skew add up to the true arc length; 1.0 for a straight track.
+    scale: float = 1.0
 
     @property
     def length(self) -> float:
-        return math.hypot(self.x2 - self.x1, self.y2 - self.y1)
+        return math.hypot(self.x2 - self.x1, self.y2 - self.y1) * self.scale
+
+
+ARC_CHORD_TOL = 0.05  # mil: largest gap between an arc and its chords (sagitta); 1.3 um
+
+
+@dataclass(frozen=True)
+class Arc:
+    """An arc track as the editor stores it: start, end and signed sweep in degrees.
+
+    A positive sweep turns counter-clockwise in the editor frame (y up), the same convention as
+    EasyEDA's ARC records and the MCP's stitch geometry.
+    """
+    net: str
+    layer: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    angle: float
+    w: float
+
+    def center_radius(self):
+        t = math.radians(self.angle)
+        dx, dy = self.x2 - self.x1, self.y2 - self.y1
+        k = 0.5 / math.tan(t / 2)
+        cx, cy = (self.x1 + self.x2) / 2 - dy * k, (self.y1 + self.y2) / 2 + dx * k
+        return cx, cy, math.hypot(self.x1 - cx, self.y1 - cy)
+
+    @property
+    def length(self) -> float:
+        return abs(math.radians(self.angle)) * self.center_radius()[2]
+
+    def points(self, tol: float = ARC_CHORD_TOL) -> list:
+        """Start, end and equally spaced points between them, every chord within tol of the arc."""
+        cx, cy, r = self.center_radius()
+        t = math.radians(self.angle)
+        step = 2 * math.acos(max(-1.0, 1 - tol / r)) if r > tol else math.pi / 8
+        n = max(2, math.ceil(abs(t) / min(step, math.pi / 8)))
+        a0 = math.atan2(self.y1 - cy, self.x1 - cx)
+        mid = [(cx + r * math.cos(a0 + t * i / n), cy + r * math.sin(a0 + t * i / n)) for i in range(1, n)]
+        return [(self.x1, self.y1), *mid, (self.x2, self.y2)]
+
+
+def check_arc(net, layer, x1, y1, x2, y2, angle, w) -> Arc:
+    """Validate one arc record; an arc that cannot be placed is an error, never silently dropped."""
+    vals = (x1, y1, x2, y2, angle, w)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals):
+        raise ValueError(f"arc on {net or '(no net)'}: non-numeric geometry {vals}")
+    if not 1e-9 < abs(angle) < 360 or math.hypot(x2 - x1, y2 - y1) < 1e-9:
+        raise ValueError(f"arc on {net or '(no net)'}: degenerate (sweep {angle} deg, "
+                         f"start ({x1}, {y1}), end ({x2}, {y2}))")
+    return Arc(net or "", layer, float(x1), float(y1), float(x2), float(y2), float(angle), float(w))
 
 
 @dataclass
@@ -172,6 +229,13 @@ class Board:
     source: dict = field(default_factory=dict)
     # schematic snapshot: ref -> {"value", "x", "y", "pins": {num: (x, y)}} (any units; only proximity is used)
     sch: dict = field(default_factory=dict)
+    # Arc tracks as read; each is also in segs as chords (Seg.arc = its index), so every geometric
+    # check, length and connectivity pass sees arcs without special cases.
+    arcs: list = field(default_factory=list)
+
+    def track_count(self) -> int:
+        """Track primitives as drawn: straight tracks plus arcs (not their chords)."""
+        return sum(1 for s in self.segs if s.arc < 0) + len(self.arcs)
 
     # ---- derived views -------------------------------------------------
     @property

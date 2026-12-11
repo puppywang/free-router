@@ -3,7 +3,9 @@
 Expected layout (as written by easyeda-all-in-one-mcp `pcb-flow`):
     <dir>/floorplan.json          board spec (optional but recommended)
     <dir>/work/board.json         components + pins (required)
-    <dir>/work/tracks.json        routed copper (optional -> pre-route analysis only); a Specctra session
+    <dir>/work/tracks.json        routed copper (optional -> pre-route analysis only): "lines"
+                                  [net, layer, x1, y1, x2, y2, width], "arcs" [net, layer, x1, y1, x2, y2,
+                                  sweep_deg, width] (sweep > 0 = counter-clockwise, y up), "vias"; a Specctra session
                                   (.ses) from Freerouting / fastroute works too, without importing it first
     <dir>/work/route.dsn          Specctra export (optional -> exact pad shapes/layers)
     <dir>/work/sch.json           schematic parts snapshot (optional -> component values and which IC a
@@ -18,7 +20,7 @@ from statistics import median
 
 from .dsn import read_dsn
 from .ses import read_ses
-from .model import ALL_LAYERS, Board, Comp, Pad, Rules, Seg, Via
+from .model import ALL_LAYERS, Board, Comp, Pad, Rules, Seg, Via, check_arc
 
 EASYEDA_LAYER = {1: "Top", 2: "Bottom"}
 for _i in range(15, 47):
@@ -219,7 +221,8 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     if dsn and dsn["layers"]:
         layer_set = {_dsn_layer(l) for l in dsn["layers"]}
     if tracks:
-        layer_set |= {EASYEDA_LAYER.get(int(l[1]), str(l[1])) for l in tracks.get("lines", [])}
+        layer_set |= {EASYEDA_LAYER.get(int(l[1]), str(l[1]))
+                      for l in (*tracks.get("lines", []), *tracks.get("arcs", []))}
     if ses:
         layer_set |= {_dsn_layer(w[1]) for w in ses["wires"]}
     for pour in spec.get("pours", []):
@@ -289,12 +292,23 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
         planes[pour["net"]] += [l for l in lays if l not in planes[pour["net"]]]
 
     # ---- copper ----------------------------------------------------------
-    segs, vias = [], []
+    segs, vias, arcs = [], [], []
     if tracks:
         for l in tracks.get("lines", []):
             net, lay, x1, y1, x2, y2 = l[0], int(l[1]), *map(float, l[2:6])
             w = float(l[6]) if len(l) > 6 else rules.width_of(net)
             segs.append(Seg(net or "", EASYEDA_LAYER.get(lay, str(lay)), x1, y1, x2, y2, w))
+        for a in tracks.get("arcs", []):
+            if len(a) < 7:
+                raise ValueError(f"arc record needs [net, layer, x1, y1, x2, y2, sweep_deg, width?]: {a}")
+            net, lay = a[0] or "", int(a[1])
+            w = float(a[7]) if len(a) > 7 else rules.width_of(net)
+            arc = check_arc(net, EASYEDA_LAYER.get(lay, str(lay)), *a[2:7], w)
+            pts = arc.points()
+            chords = [math.dist(p, q) for p, q in zip(pts, pts[1:])]
+            scale = arc.length / sum(chords)
+            segs += [Seg(arc.net, arc.layer, *p, *q, arc.w, len(arcs), scale) for p, q in zip(pts, pts[1:])]
+            arcs.append(arc)
         for v in tracks.get("vias", []):
             vias.append(Via(v[0] or "", float(v[1]), float(v[2]), float(v[3]) if len(v) > 3 else 24.0,
                             float(v[4]) if len(v) > 4 else 12.0))
@@ -319,7 +333,7 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
                                           "unmatched": geometry_unmatched,
                                           "warnings": dsn.get("geometry_warnings", []) if dsn else [],
                                           "estimated": not bool(dsn_pins)}},
-                 sch={k: v for k, v in sch.items() if k in comps})
+                 sch={k: v for k, v in sch.items() if k in comps}, arcs=arcs)
 
 
 def _read_json(path):

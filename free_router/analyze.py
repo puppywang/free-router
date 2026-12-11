@@ -459,7 +459,7 @@ class Analyzer:
             detours = self._detours(lens)
             ratios = [d["ratio"] for d in detours["all"]]
             metrics["routing"] = {
-                "segments": len(b.segs), "vias": len(b.vias), **self._via_kinds(),
+                "segments": b.track_count(), "arcs": len(b.arcs), "vias": len(b.vias), **self._via_kinds(),
                 "total_mm": _r(sum(per_layer.values()) * MIL2MM),
                 "per_layer_mm": {k: _r(v * MIL2MM) for k, v in sorted(per_layer.items())},
                 "unrouted": len(conn["unrouted"]), "dangling": len(conn["dangling"]),

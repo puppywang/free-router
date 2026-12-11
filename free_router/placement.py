@@ -54,7 +54,7 @@ def with_moves(board: Board, moves: list) -> Board:
     for m in moves:
         c = nb.comps[m["ref"]]
         nb.comps[m["ref"]] = transformed(c, m.get("x"), m.get("y"), m.get("rot"))
-    nb.segs, nb.vias, nb.routed = [], [], False  # copper is invalid after a move
+    nb.segs, nb.vias, nb.arcs, nb.routed = [], [], [], False  # copper is invalid after a move
     return nb
 
 

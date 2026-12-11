@@ -270,7 +270,7 @@ GND 平面审计（`final-01/gnd-plane-audit/`）：
 ## 待办
 
 1. ~~抓编辑器快照，用原生铜皮重跑电源审计和 GND 平面审计~~：已完成，见“原生快照复核”。
-2. ~~MCP 修正~~：已提交到 MCP worktree `D:/HomeProject/mcp-wt/usb-hub-validation` 的 `usb-hub-validation` 分支。12-11 以 `--no-ff` 合进 MCP main（合并提交 `a74b9e1`，无冲突，合并后单元测试 204/204），已推送到 `puppywang/easyeda-all-in-one-mcp` main。
+2. ~~MCP 修正~~：已提交到 MCP worktree `D:/HomeProject/mcp-wt/usb-hub-validation` 的 `usb-hub-validation` 分支。12-11 以 `--no-ff` 合进 MCP main（合并提交 `a74b9e1`，无冲突，合并后单元测试 204/204），已推送到 `puppywang/easyeda-all-in-one-mcp` main。12-11 删除了已合并的 worktree（`D:/HomeProject/mcp-wt/` 下的 `usb-hub-validation`、`fr-router`）和本地分支 `usb-hub-validation`、`drc-gate`、`fr-router`；`runs/` 下引用 worktree 的 11 个本地脚本（如 `editor-task.mjs`、`build_native_capture.py`）已改指 MCP 主仓库 `D:/HomeProject/easyeda-all-in-one-mcp`。
    - `09ffb3a` silk：
      - 焊盘坐标按 floorplan 的 `dsn_offset_x/y` 换算成编辑器坐标；
      - 板边按 DSN 板框多边形判断，圆角、倒角都算对；

@@ -32,6 +32,24 @@
   - 导出为 `final-04/VL822-Hub-scratch-final-04.epro`（SHA-256 `57b1d1d4…ec1745c4f788`）；
   - 详见 `docs/arc-tracks-and-fillet-trial.md`。
   - 注意：`runs/` 下旧的电源审计脚本不认弧线，final-01 的原生快照审计对应的是加弧线前的铜皮。弧线没有改变线宽，只缩短了转角处的路径。
+- 12-11 补了 6 个换层回流 GND 过孔（弧线保留）。分析器的 si_return_path 规则：信号过孔在两层 GND 平面之间换参考层时，100 mil 内要有 GND 过孔。原先有 6 个信号过孔不满足：
+  - 用 MCP `pcb_flow_stitch` 先试算再施加，过孔 18/8 mil，只放过孔、不连焊盘；
+  - 施加后几何 DRC 和连通性都是 0 新增，原有 2898 个图元没有变化；
+  - 全板 DRC 仍只有 HSD0 一项（1.179 mm）；已保存。
+
+  | 信号网络 | 信号过孔 (mil) | 原最近 GND 过孔 | 新 GND 过孔 (mil) | 新距离 |
+  |---|---|---|---|---|
+  | $1N5458 | (1618.3, 643.9) | 109 mil | (1684, 578) | 93 mil |
+  | HSD0+ | (1572, 361.7) | 123 mil | (1556, 438) | 78 mil |
+  | HSD1+ | (1968.7, 984.1) | 174 mil | (2058, 984) | 89 mil |
+  | HSD1− | (1951.7, 1001.1) | 156 mil | (1952, 1092) | 91 mil |
+  | HSD3− | (1685.9, 1086.1) | 101 mil | (1686, 1126) | 40 mil |
+  | USS_XI | (1284.2, 836.1) | 165 mil | (1294, 862) | 28 mil |
+
+  - $1N5458、HSD1± 周围走线太密，60 mil 内找不到合法位置，把搜索半径放宽到 95 mil 才放下，最后在 78–93 mil，满足 100 mil 的要求但余量不大。
+  - 复核：用同一份板子数据分别带和不带这 6 个过孔跑分析器。区别只有 6 条 si_return_path 消失（换层无回流 6/13 → 0/13），没有新增问题，走线长度、差分长度差不变。
+  - 导出为 `final-05/VL822-Hub-scratch-final-05.epro`（SHA-256 `92d14bb3…a0f0b12e`，1 076 735 字节）。已核对包内 PCB2_1 有 168 个过孔，含这 6 个新过孔，弧线仍是 309 段；PCB1、PCB2、PCB1_1 和 final-04 一致。比 final-04 小，是因为试验副本 1 已删除。
+  - 运行目录 `runs/usb3-hub-scratch-20261210/return-vias/`（`floorplan.json` 的 `stitch` 段、试算计划 `work/backups/2026-12-11T08-05-43-840Z-c95c0d8a/stitch-plan.json`、事务记录 `work/stitch-transactions/0bc9931f-….json`）。
 
 ## 布局（我们自己的拓扑）
 
@@ -267,7 +285,7 @@ GND 平面审计（`final-01/gnd-plane-audit/`）：
   - `audit-config/power-audit-config-scratch.json`。
 - DRC 修正：`fix/plan-fix.json`、`fix/drc-gate.json`
 - 丝印：`silk/`（`labels-plan.json`、`silk_plan_local.json`、`silk-final-boxes.json`）
-- 最终：`final-01/`（保存、统计、截图、epro）；`final-02/`、`final-03/`（后续修改的 epro 与导出计划）
+- 最终：`final-01/`（保存、统计、截图、epro）；`final-02/` … `final-05/`（后续修改的 epro 与导出计划）；`return-vias/`（回流过孔）
 - 原生快照复核：
   - 抓取 `audit-config/build_native_capture.py`、`audit-config/native-capture.template.js` → `final-01/native/`；
   - 电源审计 `final-01/power-audit-native/`；
@@ -295,3 +313,4 @@ GND 平面审计（`final-01/gnd-plane-audit/`）：
 8. 打样后实测快充：用手机加 USB 电流表测默认固件下各口能拿到的电流；拿不到 1.5 A 就在下一版加 SPI Flash 并配置固件。
 9. 12-11 同步原理图时，旧版 MCP 服务（合并前启动）误打开了 PCB1 并重新保存了一次。和 final-01 epro 里的 PCB1 逐项比对过（85 个器件、311 个焊盘网络、425 个过孔、343 段走线），没有实际改动。以后合并 MCP 之后要先重连服务。
 10. ~~USB5.A1 GND 回流偏弱~~：12-11 已补 A1→B12 顶层短线。
+11. ~~6 个换层信号过孔缺回流 GND 过孔~~：12-11 已补 6 个 GND 过孔，见“结论”。

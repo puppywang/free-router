@@ -1,10 +1,88 @@
 # free-router
 
+**VL822 原布局重布已在离线复核中通过。** `route-pairs --plane-source … --plane-full-width` 根据立创铺铜实测值检查差分线边缘与过孔避空。55 × 55 mm 板上 129 个器件保持原位，104 个网络全部接通，20 对差分换层对称。执行 `reinforce-returns` 后共用 195 个 18/8 mil 过孔，最远回流距离为 79.3 mil。候选尚待立创重铺铜和原生 DRC。[算法与复现步骤](https://github.com/puppywang/free-router/blob/master/docs/plane-feedback.md)中的本地算例和交互报告位于 `runs/`，按仓库规则不随源码发布。
+
+**立创 EDA 的 VL822 PCB2_2 已保存并重新读回。** 55 × 55 mm，104 网全通，原生 DRC 为 0，线上保留 192 个 18/8 mil 过孔。按实际 9.1 mil 避空优化后，离线候选使用 13 个 15/7 mil 孔，地孔外圈完整覆盖从 75 个增加到 87 个。小孔候选尚未写入在线工程。[交互对照](file:///E:/HomeProject/free-router/runs/live-20261214/main.html#g191) · [在线复核](file:///E:/HomeProject/free-router/runs/live-20261214/saved/summary.json) · [版本区别、层叠记录和复跑方法](file:///E:/HomeProject/free-router/docs/editor-planes.md)
+
+新增 `pareto-fit`。在 55 × 55 mm 六层 VL822 上，工具联动差分走线、信号过孔和地孔，104 网全通。相对上轮综合版，5 对换层差分线的 138 项比较中，49 项改善、89 项持平、0 项退步。标称间距平行段合计增加 1.1872 mm。整板最大换层累计差保持 0.6461 mm，地孔额外栅格余量不足从 3 处减至 1 处。另保留 0.6402 mm 的低峰值分支。[交互复核](file:///E:/HomeProject/free-router/runs/pareto-20261214/main.html#DP8) · [两版取舍](file:///E:/HomeProject/free-router/runs/pareto-20261214/branches.html#DP17) · [综合版铜线](file:///E:/HomeProject/free-router/runs/pareto-20261214/auto/guard/tracks.json) · [算法、验收与复跑](file:///E:/HomeProject/free-router/docs/pareto-fit.md)
+
+在 55 × 55 mm 六层 VL822 上，`fit-transitions --sweep-vias` 改变差分过孔的净距约束方向，`rebuild-transitions --refit` 可在整段拉长受阻时固定原有短线。SSRX0 换层处的最大累计差从 0.6461 降至 0.6402 mm，DP19 从 0.5442 降至 0.5421 mm。104 网全通。两对的标称间距平行段合计减少 0.2330 mm，保留原方案作为综合基线。[交互对照](file:///E:/HomeProject/free-router/runs/sweep-20261213/main.html#DP17) · [分项复核](file:///E:/HomeProject/free-router/runs/sweep-20261213/comparison.json) · [搜索原理、取舍与复跑命令](file:///E:/HomeProject/free-router/docs/via-sweep.md)
+
+`joint-fit` 可同时调整共用回流孔的两对差分线。`rebuild-transitions --refit` 可改变过孔两侧的折弯形状，再联合恢复 P、N 各自的端到端长度。55 × 55 mm 六层 VL822 的 15 个阶段已分步复核，104 网全通。最后一步将 DP19 换层累计差从 0.6201 降至 0.5442 mm，线段从 30 减至 27，标称间距平行段增加 0.123 mm。整板峰值仍是 SSRX0 的 0.6461 mm。[DP19 对照图](file:///E:/HomeProject/free-router/runs/refit-20261213/main.html#DP19) · [共用地孔](file:///E:/HomeProject/free-router/runs/coupled-20261213/compare.html#DP17) · [最新铜线](file:///E:/HomeProject/free-router/runs/exchange-20261213/fresh/refitted/tracks.json) · [15 阶段复核](file:///E:/HomeProject/free-router/runs/refit-20261213/full.json) · [算法、适用范围与复跑](file:///E:/HomeProject/free-router/docs/bend-refit.md)
+
+`exchange-transitions` 和 `fit-transitions --shared-returns --protect-launches` 现可联合优化差分孔次序、共用地孔和两端出线。55 × 55 mm 六层 VL822 从空白铜线通过十个阶段，104 网全通，192 孔，19 对点对点换层对称。相比上一版，最差换层点累计差从 0.7386 降到 0.6461 mm，DP6 降到 0.4104 mm。五条串联电容发送通道最大端到端差 0.1023 mm。[两版交互对照](file:///E:/HomeProject/free-router/runs/exchange-20261213/compare.html#DP12) · [SSRX0](file:///E:/HomeProject/free-router/runs/exchange-20261213/compare.html#DP17) · [最终铜线](file:///E:/HomeProject/free-router/runs/exchange-20261213/fresh/guarded-3/tracks.json) · [十阶段复核](file:///E:/HomeProject/free-router/runs/exchange-20261213/guarded-replay.json) · [算法、取舍与复跑](file:///E:/HomeProject/free-router/docs/corner-exchange.md)
+
+`rebuild-transitions` 可在固定全部过孔和端到端长度的条件下，跨换层点重新分配调长量，成对合并、重建折弯。55 × 55 mm 六层 VL822 从空白铜线自动完成六个阶段，104 网全通。末轮将最差局部累计差从 0.8666 降至 0.7386 mm，标称间距平行段增加 2.935 mm，减少 26 段走线。四份起始布线均有改善。[交互对照](file:///E:/HomeProject/free-router/runs/turn-20261213/inspect.html#DP6) · [DP12 出线取舍](file:///E:/HomeProject/free-router/runs/turn-20261213/inspect.html#DP12) · [最终铜线](file:///E:/HomeProject/free-router/runs/turn-20261213/fresh/reconstructed/tracks.json) · [搜索方法、验收和复跑命令](file:///E:/HomeProject/free-router/docs/turn-transfer.md)
+
+`fit-transitions` 现可在端到端长度不变的条件下，联合调整两条差分线的折点、信号孔和回流孔。55 × 55 mm 六层 VL822 从空板自动跑通 104 网，192 孔，19 对点对点换层对称。最差换层点累计长度差从 1.1300 降至 0.8666 mm，SSRX0 从 0.6718 降至 0.6533 mm。`explain-transitions` 可定位限制改善的孔、短线和间距。[交互复核](file:///E:/HomeProject/free-router/runs/phase-20261213/verified.html#DP6) · [SSRX0](file:///E:/HomeProject/free-router/runs/phase-20261213/verified.html#DP17) · [整板铜线](file:///E:/HomeProject/free-router/runs/phase-20261213/fresh/balanced/tracks.json) · [数据、局限和复跑命令](file:///E:/HomeProject/free-router/docs/transition-balance.md)
+
+`fit-parallel --passes 4` 联合调整差分线两侧的折点，所有轮次共用最初的位移上限。55 × 55 mm 六层 VL822 保持 104 网全通、192 个过孔，9 对同层标称间距平行段合计增加 4.792 mm。四层 RC4 AIO 和 H723 的 USB 接口侧分别增加 1.094、0.755 mm。三板原尺寸冻结检查均为零违规、零未连，112 段固定接点间的路径长度变化均小于 0.000001 mm。[三板交互对照](file:///E:/HomeProject/free-router/runs/parallel-20261213/verified.html) · [VL822 铜线](file:///E:/HomeProject/free-router/runs/parallel-20261213/vl4/tracks.json) · [逐对数据、局部长度差和复跑方法](file:///E:/HomeProject/free-router/docs/parallel-fit.md)
+
+55 × 55 mm 六层 VL822 在 12.50 mil 参考间距下保持 104 网全通。工具自动微调 CV14，随后联合重布 SSRX0、DP14、DP19，联动两个地孔，新增一个地孔。DP12 最远回流从 54.12 降至 26.06 mil，SSRX0 从 59.51 经 53.18 降至 35.99 mil。整板 192 孔，三种离线冻结检查全部通过。[交互对照](file:///E:/HomeProject/free-router/runs/weave-20261213/review-12.5.html) · [三档数据和复跑方法](file:///E:/HomeProject/free-router/docs/joint-return.md) · [布局阶段](file:///E:/HomeProject/free-router/docs/return-guard.md)
+
+`route-pairs --adaptive-reference` 现按网络阻挡关系分组求解，固定电源和锁定对象，可在同布局的两份完整走线间自动择优。55 × 55 mm 六层 VL822 固定布局 12.25 mil 版布通 104 网，相比严格重布少 5 孔、少 4 次点对点换层、整板短 5.248 mm。[两份整板走线](file:///E:/HomeProject/free-router/runs/regions-20261213/choice-12.25.html#DP14) · [SSRX0](file:///E:/HomeProject/free-router/runs/regions-20261213/regions-12.25.html#local-2) · [逐对变化、实测与复跑](file:///E:/HomeProject/free-router/docs/regional-reference-fit.md)
+
+`route-pairs --reference-gap 12 --adaptive-reference` 可优先联合调整相邻差分对和可移动的普通信号孔。55 × 55 mm 六层 VL822 的固定布局局部修复后布通 104 网，最小八边形间距 12.101 mil，比严格重布少 5 个孔。固定布局的 12.15 mil 压力测试在两轮失败后自动恢复，最后实测 12.168 mil。[自动布局主方案](file:///E:/HomeProject/free-router/runs/joint-fit-20261213/inspect-auto12.html#envelope) · [SSRX0 局部修复](file:///E:/HomeProject/free-router/runs/joint-fit-20261213/compare-fixed12.html#repair) · [联合移动三孔](file:///E:/HomeProject/free-router/runs/gap-sweep-20261213/compare-recovered12p15.html#local-1) · [算法和实测](file:///E:/HomeProject/free-router/docs/joint-reference-fit.md)
+
+`route-pairs` 现在从两端分别优化走到每个换层点时的差分长度差。55 × 55 mm 六层 VL822 的 12 mil 自动布局版布通 104 网，19 对点对点换层对称。9 组成对过孔的最坏累计差从 1.4156 降到 1.1300 mm，SSRX0 从 0.7774 降到 0.6908 mm。全板缩短 1.946 mm，过孔保持 191 个。[DP6 换层点](file:///E:/HomeProject/free-router/runs/cumulative-20261213/compare-auto12.html#via-DP6-1) · [SSRX0](file:///E:/HomeProject/free-router/runs/cumulative-20261213/compare-auto12.html#via-DP17-2) · [五组电容错位](file:///E:/HomeProject/free-router/runs/cumulative-20261213/compare-five12.html#DP17) · [算法、对照与复跑](file:///E:/HomeProject/free-router/docs/prefix-fit.md)
+
+`route-pairs` 现在会自动改变换层附近的走线形状，并重新分配相邻网络共用的回流地孔。55 × 55 mm 六层 VL822 从空板接通 104 网，SSRX0 分层差从 0.7150 mm 降至不足 0.000001 mm，最坏换层点累计差从 1.0782 降至 0.7774 mm。全板最远回流距离从 66.5 缩至 60.2 mil，过孔保持 191 个。[换层点 1](file:///E:/HomeProject/free-router/runs/transition-fit-20261213/review-auto12.html#via-DP17-1) · [换层点 2](file:///E:/HomeProject/free-router/runs/transition-fit-20261213/review-auto12.html#via-DP17-2) · [独立复核](file:///E:/HomeProject/free-router/runs/transition-fit-20261213/checked-auto12.json) · [算法与复跑方法](file:///E:/HomeProject/free-router/docs/transition-fit.md)
+
+`route-pairs` 会在整板布通后联合调整差分对两根线的转角、换层孔和可用回流地孔。55 × 55 mm 六层 VL822 的 12 mil 自动布局版从空板接通 104 网，过孔保持 191 个。SSRX0 每根从 35.5913 缩至 34.7707 mm，分层长度差从 0.8019 降至 0.7150 mm。三对合计缩短 2.2055 mm，22 处换层的回流距离 6 处缩短、16 处不变。[交互对照](file:///E:/HomeProject/free-router/runs/stitch-fit-20261213/compare-auto12.html#DP17) · [独立复核](file:///E:/HomeProject/free-router/runs/stitch-fit-20261213/checked-auto12.json) · [算法、限制与复跑方法](file:///E:/HomeProject/free-router/docs/layer-fit.md)
+
+55 × 55 mm 六层 VL822 从空板自动完成 104 网，191 个过孔。两条普通网各省下一个过孔，工具把这两个孔用于同网参考面回流，最远距离从 82.0 降至 66.5 mil。跨不同参考网络时，工具会同时检查共用电容的每一处换层。四层 H723 和 RC4 AIO 分别接通 58、59 网，20 项接入距离中 8 项缩短，12 项不变。三板均通过离线原尺寸冻结检查。[VL822 回流](file:///E:/HomeProject/free-router/runs/reuse-20261212/layers-auto12.html#returns) · [SSRX0 分层铜长](file:///E:/HomeProject/free-router/runs/reuse-20261212/layers-auto12.html#DP17) · [H723 电源线平移](file:///E:/HomeProject/free-router/runs/feeds-20261213/compare-h.html#feed-C16.1) · [RC4 接入孔](file:///E:/HomeProject/free-router/runs/feeds-20261213/compare-rc.html#feed-C10.1) · [设计取舍、限制与复跑命令](file:///E:/HomeProject/free-router/docs/return-exchange.md)
+
+55 × 55 mm 六层 VL822 横移输入已在 12 mil 差分线至异网非地过孔间距目标下，从空板自动布通 104 网。工具先寻找狭窄出口，接地受阻时只重布实际挡路的信号，高速对改道后再回查临时孔位。自动布局将 CTX9 和 CTX10 各左移 24 mil，最终 191 个过孔，最小圆形边缘间距 12.168 mil，八边形保守间距 12.101 mil。19 对点对点最大长度差 0.001018 mm，镜像分支另计。[自动布局](file:///E:/HomeProject/free-router/runs/access-20261212/inspect-joint12.html#placement-DP19) · [固定布局回查](file:///E:/HomeProject/free-router/runs/access-20261212/inspect-refit12.html#pocket) · [接地重布](file:///E:/HomeProject/free-router/runs/access-20261212/inspect-joint12.html#ground) · [独立复核和复跑方法](file:///E:/HomeProject/free-router/docs/track-pockets.md)
+
+`route-pairs` 在 55 mm 六层 VL822 空板上自动接通 104 网。指定 11 mil 线孔间距，工具在移件失败后将位移从 24 缩至 16 mil，得到 190 个过孔、点对点最大差 0.001018 mm 的候选。镜像 USB-C 分支 DP20 最差长度差从 0.897 降至 0.773 mm。9.35 mil 固定布局对照中，按实际路径筛选后，LED4 需重布的邻网从 12 个降至 1 个，普通信号重试检查减少 39.91%。[自动缩步与移件](file:///E:/HomeProject/free-router/runs/multi-pass-20261212/inspect-adaptive11.html#placement-DP19) · [按路径拆线](file:///E:/HomeProject/free-router/runs/multi-pass-20261212/inspect-balanced.html#cut) · [独立复核与复跑命令](file:///E:/HomeProject/free-router/docs/path-retry.md)
+
+`route-pairs` 遇到普通网被新生成的回流地孔挡住时，可以让出孔位并重新分配回流。重试时只拆掉发生冲突的普通网，仍有布局预算时比较双方完成后处理的铜线。55 mm 六层 VL822 上行口两颗电容横移 22 mil 的空板，禁止移件时从一网受阻变为 104 网全通。允许调整时，最终过孔从 195 个降至 191 个，最远回流距离从 76.5 降至 49.0 mil。[地孔冲突交互图](file:///E:/HomeProject/free-router/runs/negotiation-20261212/view-final-fixed.html#exchange) · [自动移件结果](file:///E:/HomeProject/free-router/runs/negotiation-20261212/view-final-auto.html#placement-DP19) · [同布局对照与复跑命令](file:///E:/HomeProject/free-router/docs/stitch-exchange.md)
+
+`route-link --clock --auto-refine` 会在两组差分线共用错列通孔连接器时比较中间与外侧通道。器件和两组差分信号孔位置不变，H723 和 RC4 AIO 的两组走线合计分别缩短 11.196 和 11.640 mm。两板从空板复跑分别接通 58、59 网。RC4 的普通网重布使整板多用 5 个过孔。[H723 交互对照](file:///E:/HomeProject/free-router/runs/tree-neck-20261212/compare-h.html#ports) · [RC4 交互对照](file:///E:/HomeProject/free-router/runs/tree-neck-20261212/compare-rc.html#ports) · [算法、取舍与复跑命令](file:///E:/HomeProject/free-router/docs/port-corridor.md)
+
+`route-pairs` 可以在一轮布局调整中同时对齐多组串联电容，普通网受阻时还会按实际铜线冲突计算横向位移。55 mm 六层 VL822 的四种错位空板均自动布通 104 网。两组错位样本从三次布局调整降到一次，六个导出文件与原结果逐字节一致。[叠加错位交互图](file:///E:/HomeProject/free-router/runs/vl822-batch-20261212/view-joint.html#placement-DP19) · [对照数据、限制与复跑步骤](file:///E:/HomeProject/free-router/docs/bridge-recovery.md)
+
+`route-pairs` 已能联动调整两层差分转角、成对信号孔和共用地孔。原板 SSRX0 末端这组换层点的最远回流距离从 49.57 降到 38.36 mil，上行口电容偏移的布局从 59.05 降到 49.16 mil。三种布局均保持 104 网全通。可查看[原板本步对比](file:///E:/HomeProject/free-router/runs/vl822-corners-20261212/view-vl822.html#corner)、[四步整板对比](file:///E:/HomeProject/free-router/runs/vl822-corners-20261212/overall-vl822.html#returns)与[算法、限制和复跑命令](file:///E:/HomeProject/free-router/docs/return-corner.md)。
+
+`route-pairs` 在空板重建后可联动调整地孔、相邻差分线和成对信号孔。55 × 55 mm 六层 VL822 原板的 104 网全部接通，22 个换层点的回流距离都缩短，最远从 88.0 降至 49.6 mil，仍为 191 孔。三种布局均通过三种冻结导入复核。[整板交互对比](file:///E:/HomeProject/free-router/runs/vl822-slides-20261212/overall-vl822.html#returns) · [算法、适用边界与复跑步骤](file:///E:/HomeProject/free-router/docs/return-corridor.md)
+
+单独启用地孔重排时，55 mm 六层 VL822 原布局上有 20 处回流距离缩短，最远从 88.0 mil 降至 69.1 mil。过孔总数、所有走线、信号孔与供电孔不变。详见[三种布局的验证和复跑方法](file:///E:/HomeProject/free-router/docs/return-balance.md)与[原板回流孔交互对比](file:///E:/HomeProject/free-router/runs/vl822-returns-20261212/view-vl822.html#returns)。
+
+`route-pairs` 可以根据每轮阻塞情况连续调整多组串联电容或电阻。55 × 55 mm 六层 VL822 在三组电容同时错开约 38 mil 的测试中，工具自动调整六颗电容，接通 104 网。原板复跑未移动器件，走线文件与上版一致。详见[对照结果与复跑方法](file:///E:/HomeProject/free-router/docs/series-alignment.md)、[移件前后交互图](file:///E:/HomeProject/free-router/runs/vl822-align-20261212/view-triple.html#placement-DP19)和[独立复核](file:///E:/HomeProject/free-router/runs/vl822-align-20261212/review-triple.json)。
+
+`free-router route-link --clock --auto-refine` 从未布线的扁平 DSN 启动，自动接续 USB、晶振、多点总线与共用开关的差分分支。H723 四层板 58 网全部布通，SI 几何提示从 10 条降到 5 条，最终为 0。原尺寸复跑 0 未连、0 违规。CAN0、CAN2 的六组成对路径按铜接触点复核，最大差值 0.0180 mm。原理图关联的两颗电容仍需核对供电距离。详见[验证方法与适用边界](file:///E:/HomeProject/free-router/docs/switched-trees.md)和[可切换的布线对照](file:///E:/HomeProject/free-router/runs/side-taps-20261212/pipeline.html#CAN2_H)。
+
+RC4 AIO 四层板现已自动接通 59 网，SI 几何提示从 9 条降至 6 条，分支优化后为 0，原尺寸复跑 0 未连、0 违规。工具按开关、电阻排和孔列计算两组差分通道，比较两套布局与两种拆线策略。六组成对路径的最大接触点差为 0.04101 mm。供电方面，U5 至 C22 的铜路变长，五项电容距离仍高于参考值。详见[复跑方法与取舍](file:///E:/HomeProject/free-router/docs/switched-trees.md)、[交互对比](file:///E:/HomeProject/free-router/runs/rc-cross-20261212/rail.html#CAN2_H)和[独立复核](file:///E:/HomeProject/free-router/runs/rc-cross-20261212/review-rail.json)。
+
+新增 [可翻转 USB 接口与晶振联合布局布线](file:///E:/HomeProject/free-router/docs/reversible-link.md)。`free-router route-link --clock` 从原始未布线 DSN 自动布通两块四层板，支持接口断点重试和器件位移上限。两种插入方向的 USB 最大长度差分别为 0.060214 mm 和 0.078628 mm。可查看 [RC4 AIO](file:///E:/HomeProject/free-router/runs/xboard-20261212/rc-final.html) 与 [H723](file:///E:/HomeProject/free-router/runs/xboard-20261212/h-final.html) 的离线铜线。两板仍有 CAN 和 SWCLK 的 SI 提示，文档保留机械孔模型差异和对照结果。
+
 PCB 布局与布线之间的「反馈层」。它分析一块已布局（可选已布线）的板子，输出**带位置、带归因、带验证收益**的问题清单和可持久化的布局规则，交给布局 agent 迭代。
 
 设计背景见 [docs/feedback-router-design.md](docs/feedback-router-design.md)，方案调研见 [docs/autorouting-alternatives-research.md](docs/autorouting-alternatives-research.md)。
 
-当前进度：**P2 全局布线器**。分析器读取现有布局和布线结果（例如 Freerouting 导回后的铜皮），同时自己跑一遍多层全局布线（PathFinder 协商拥塞，整板亚秒级），用来估计拥塞、过孔和绕行，并对每条移动建议做增量重布验证。它不做详细布线，详细布线仍交给 Freerouting 等引擎。
+当前提供多层全局布线估算、布局建议、联合差分重布和受约束的整板详细布线。分析器读取现有布局和铜皮，运行 PathFinder 协商拥塞算法，估计拥塞、过孔和绕行，并对移动建议做增量重布验证。`free-router bundle` 能从多份布线结果中选取已布通的差分对，联合调整相邻线段，输出局部重布后的整板铜线候选。用法、约束及 VL822 验证见 [差分对联合重布](file:///E:/HomeProject/free-router/docs/bundle.md)。
+
+[差分对联合拆线与回流孔调整](file:///E:/HomeProject/free-router/docs/pair-exchange.md)在 55 × 55 mm 六层 VL822 的原布局和两套扰动布局上，从零走线和过孔自动接通 104 网，冻结 DRC 均为零未连、零违规。相对[首次完整布通的基准](file:///E:/HomeProject/free-router/docs/ground-routing.md)，每套减少 4 个信号过孔，19 对点对点差分的最大对内差降至 0.001018 mm。分支 DP20 的最大差为 0.89671 mm。可在同一视角查看 [DP14](file:///E:/HomeProject/free-router/runs/vl822-portfolio-20261212/refit.html#DP14) 和 [SSRX0](file:///E:/HomeProject/free-router/runs/vl822-portfolio-20261212/refit.html#DP17) 优化前后的布线。候选尚待编辑器重铺铜和原生 DRC。
+
+`free-router route-pairs` 可在同一任务中补布点对点差分对和多焊盘普通信号。工具从铜连通图识别开路，按阻挡情况拆线重排，双线联合搜索换层和出线方向。固定布局无法通过时，可自动平移成组的串联电容或电阻，再重布两端。整批验收通过才输出候选。参见[混合布线](file:///E:/HomeProject/free-router/docs/route-pairs.md)和[布局与布线协同优化及独立复核](file:///E:/HomeProject/free-router/docs/layout-relief.md)。
+
+反序通孔排可通过成对错开过孔交换走线顺序。`route-pairs --shorten` 可在已布通板上自动筛选绕行，固定其他网络。`--check-clearance ROUTER DSN_PREP` 让工具在导出前检查三种冻结导入的线距和孔距。详见[换层交叉、自动缩短与 71 网复核](file:///E:/HomeProject/free-router/docs/crossover.md)。
+
+`route-pairs` 现在能从空线重建一端带两排镜像触点的差分对。55 mm 六层 VL822 样本删除全部 20 对差分线和 33 条普通信号后，工具在原布局及两颗电容偏移的布局下均接通 73 网。详见[镜像分支、间接阻挡和移件对照](file:///E:/HomeProject/free-router/docs/mirrored-routing.md)。
+
+[100 网自动重布与独立复核](file:///E:/HomeProject/free-router/docs/outer-routing.md)加入了密集引脚出线预留、三端网络联合重排、单面晶振及开关电源局部布线、四路 30 mil 端口供电。
+
+[102 网自动重布与电源路径复核](file:///E:/HomeProject/free-router/docs/rail-routing.md)增加了两条主电源。工具优先连接去耦支路，合并内层主干，并在其他信号布通后扩宽电源入口。基准工具可从原设计提取允许的 IC 出线宽度，删除原有走线和过孔坐标。
+
+[103 网自动重布与地平面复核](file:///E:/HomeProject/free-router/docs/input-routing.md)加入混合触点电源入口、镜像差分双面搜索、跨网络通道预留及布局重试。55 mm 六层 VL822 两种布局都接通全部非地网络，通孔统一为 18/8 mil。保留了原地网，Freerouting 仍有一组 GND 未连提示。
+
+对已经布通的板，`free-router refine` 按信号完整性告警挑选差分对，核对孔壁长度、换层顺序、串联通道预算及回流路径。可用 Freerouting 生成候选，也可开启 `--joint --control-relief --compact --shunts`，让工具成对寻路、重接相邻控制线、调整无源器件和回流孔。参见[多层差分对精修与验收](file:///E:/HomeProject/free-router/docs/refine.md)和[联合布线、布局调整及立创回读验证](file:///E:/HomeProject/free-router/docs/joint.md)。
+
+`refine --phase --branches` 支持成对过孔移位和镜像连接器多端点优化。`freeze` 可从保存版生成物理检查报告，`refine --repair-clearance` 读取匹配的报告修复微小间距不足。具体用法和 55 mm 六层板复测见[分支优化与物理检查](file:///E:/HomeProject/free-router/docs/branch-refinement.md)。
+
+`refine --escape-pads --escape-passives --escape-grounds` 联合搜索控制线、贴片电阻、供电分支和接地孔。55 mm 六层 VL822 的钻孔与贴片焊盘重叠数由 58 降至 32。详见[扇出与布局联合优化](file:///E:/HomeProject/free-router/docs/fanout-escape.md)。
+
+增加 `--joint-escape` 后，工具会一起移动器件、重接两个控制网，并在保持差分长度和换层位置的前提下调整相邻线对。配合 `--readback-work` 和 `--readback-freeze` 可复核保存后导出的焊盘、路径、实际地铜和冻结导入间距。VL822 的普通信号重叠已清零，剩余 29 个在电源及地网上。详见[多网重布与差分让位](file:///E:/HomeProject/free-router/docs/joint-escape.md)。
 
 ## 安装与运行
 

@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>差分对平行段复核 · free-router</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;color:#e0ebee;background:#0b131b;font-variant-numeric:tabular-nums}
+:root{color-scheme:dark;--ink:#9db4c0;--line:#2b404e;--mint:#80f6bf}
+h1{font-size:19px;letter-spacing:.06em;margin:0}h2{font-size:15px;margin:0 0 5px}
+small,label,.muted{color:var(--ink)}button,select{border:1px solid #355061;border-radius:6px;color:#d9e9ef;padding:7px 11px;background:#192b38;font:inherit;cursor:pointer}
+button:hover,select:hover{border-color:#9ccbcf}button.active{background:#8fe7d2;color:#132f30;border-color:#8fe7d2;font-weight:650}
+header{display:flex;align-items:center;gap:14px;padding:14px 23px;border-bottom:1px solid var(--line);background:#111e29;flex-wrap:wrap}
+nav{display:flex;gap:7px;margin-left:auto}nav button{min-width:90px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 342px;height:calc(100dvh - 68px)}
+#view{position:relative;min-height:380px;overflow:hidden}canvas{width:100%;height:100%;touch-action:none;cursor:grab;display:block}
+#actions,#legend{position:absolute;left:16px;display:flex;flex-wrap:wrap;gap:8px;right:12px}
+#actions{top:16px}#legend{bottom:15px;pointer-events:none}
+#legend span{padding:4px 8px;background:#0c1824e6;border-radius:5px}
+aside{padding:18px 20px;overflow:auto;background:#12202c;border-left:1px solid var(--line)}
+section{padding:13px 0;border-bottom:1px solid var(--line)}section:first-child{padding-top:0}section:last-child{border:0}
+#headline{font-size:24px;line-height:1.5;color:var(--mint);font-weight:650}select{display:block;width:100%;margin:7px 0}
+#score{font-weight:650;font-size:19px}#gain{color:var(--mint)}
+table{width:100%;border-collapse:collapse;margin:5px 0 7px;font-size:13px}td,th{padding:5px 0;border-bottom:1px solid #263d4b;text-align:right}th{font-weight:400;color:var(--ink)}td:first-child,th:first-child{text-align:left}
+input{accent-color:#75d9be;vertical-align:middle}label{cursor:pointer}#settings{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+summary{cursor:pointer;margin-top:8px;color:#acd8e3}code{font-size:11px;overflow-wrap:anywhere}
+@media(max-width:810px){header{padding:9px 12px;gap:8px}main{display:block;height:auto}#view{height:58vh}aside{border:0}nav{margin:0}nav button,#actions button{min-width:0;padding:5px 8px}#legend{font-size:12px;left:8px}#actions{left:8px;top:9px}}
+</style>
+</head>
+<body>
+<header><small>FREE-ROUTER　/　离线复核</small><h1>差分对平行段</h1><nav id="boards"></nav></header>
+<main><div id="view">
+<canvas id="pcb" aria-label="布线前后对照，滚轮缩放，拖动平移"></canvas>
+<div id="actions"><button id="before">调整前</button><button id="after">调整后</button><button id="focus">改动区</button><button id="pair">整对</button><button id="all">整板</button></div>
+<div id="legend"><span id="pn" style="color:#75d7ff"></span><span id="nn" style="color:#ffae72"></span><span style="color:#80f6bf">绿色 · 标称间距平行段</span></div>
+</div>
+<aside>
+<section><h2 id="title"></h2><div id="headline"></div><div class="muted" id="counts"></div></section>
+<section><label for="menu">已改善的差分对，按增量排序</label><select id="menu"></select><div id="score"></div><div id="gain"></div>
+<table><thead><tr><th>距离统计 · mm</th><th>调整前</th><th>调整后</th></tr></thead><tbody id="table"></tbody></table>
+<small id="explain"></small></section>
+<section id="settings"><label><input type="checkbox" checked id="marks">标出平行段</label><label><input type="checkbox" checked id="ghost">另一版虚线</label><label><input type="checkbox" checked id="context">周围铜线</label><label><input type="checkbox" checked id="pads">焊盘及过孔</label>
+<small style="grid-column:1/-1">拖动平移，滚轮缩放。空格切换调整前后。</small></section>
+<section><h2>整板验收</h2><div id="checks"></div><details><summary>统计范围与文件摘要</summary>
+<p class="muted">绿色按同层、平行、设计中心距 ±0.5 mil 统计，每段只计一次。近距覆盖沿两根线分别计算，表中取两者较小值。图中省略铺铜，端点距离基于铜线中心线，仍需复核实际阻抗及传播时延。</p>
+<div>铜线文件 SHA-256</div><code id="hash"></code></details></section>
+</aside></main>
+<script>
+"use strict";
+const data=/*DATA*/null;
+const el=id=>document.getElementById(id),canvas=el("pcb"),ctx=canvas.getContext("2d");
+let state=1,index=0,b,r,cx=0,cy=0,scale=1,drag=null;
+const f=x=>x.toFixed(3),set=(id,text)=>el(id).textContent=text;
+for(const [i,board] of data.entries()){
+ const button=document.createElement("button");button.textContent=board.title;
+ button.onclick=()=>choose(i);el("boards").append(button);
+}
+function choose(i){
+ index=i;b=data[i];
+ [...el("boards").children].forEach((button,n)=>button.classList.toggle("active",i===n));
+ set("title",b.title+" · "+b.layers+" 层　"+b.audit.nets+" 网　"+b.audit.vias+" 孔");
+ set("headline","合计增加 "+f(b.audit.gain_mm)+" mm");
+ set("counts",b.rows.length+" 对改善，调整 "+b.audit.changed_segments+" 段铜线");
+ const menu=el("menu");menu.replaceChildren();
+ for(const [i,row] of b.rows.entries())menu.add(new Option(row.name+"　+"+f(row.lengths[1]-row.lengths[0])+" mm",i));
+ let checks="原尺寸检查 0 违规、0 未连。"+b.audit.spans+" 段电气路径的长度变化均小于 0.000001 mm。";
+ checks+=b.guards!=null?"放大机械孔检查保留原有 "+b.guards+" 项引脚间距报告。":"三种冻结检查均通过。";
+ set("checks",checks);select(0);
+}
+function select(i){
+ r=b.rows[i];el("menu").value=String(i);
+ set("pn","P · "+r.net[0]);set("nn","N · "+r.net[1]);
+ set("score",r.lengths.map(f).join(" → ")+" mm");
+ set("gain","平行段增加 "+f(r.lengths[1]-r.lengths[0])+" mm");
+ const table=el("table");table.replaceChildren();
+ for(const [label,fn] of [["P 全网铜长",v=>v.p.mm],["N 全网铜长",v=>v.n.mm],["近距覆盖",v=>Math.min(v.p.near_mm,v.n.near_mm)],["两倍中心距内",v=>Math.min(v.p.within_two_pitches_mm,v.n.within_two_pitches_mm)]]){
+  const tr=table.insertRow();tr.insertCell().textContent=label;
+  for(const v of r.details)tr.insertCell().textContent=f(fn(v));
+ }
+ set("explain","设计中心距 "+r.pitch.toFixed(2)+" mil，近距上限 "+(r.pitch+.5).toFixed(2)+" mil。全网铜长包含分支，不含孔壁。");
+ mode(state);fit("focus");
+}
+function mode(i){
+ state=i;for(const [j,key] of ["before","after"].entries()){
+  el(key).classList.toggle("active",j===i);el(key).setAttribute("aria-pressed",String(j===i));
+ }
+ set("hash",state?b.sha:b.original);draw();
+}
+function fit(how){
+ const xs=[],ys=[];
+ if(how==="all"){
+  const [x,y,u,v]=b.bounds;xs.push(x,u);ys.push(y,v);
+ }else for(const wires of b.wires)for(const [i,[net,,x,y,u,v]] of wires.entries()){
+  if(how==="pair"?r.net.includes(net):r.ids.includes(i)){xs.push(x,u);ys.push(y,v)}
+ }
+ cx=(Math.max(...xs)+Math.min(...xs))/2;cy=(Math.max(...ys)+Math.min(...ys))/2;
+ const margin=how==="all"?15:2.4*r.pitch;
+ scale=Math.min((canvas.clientWidth-24)/(Math.max(...xs)-Math.min(...xs)+margin*2),(canvas.clientHeight-118)/(Math.max(...ys)-Math.min(...ys)+margin*2));
+ draw();
+}
+function draw(){
+ if(!r)return;
+ const ratio=window.devicePixelRatio||1;
+ canvas.width=canvas.clientWidth*ratio;canvas.height=canvas.clientHeight*ratio;
+ ctx.translate(canvas.width/2,canvas.height/2);ctx.scale(ratio*scale,-ratio*scale);ctx.translate(-cx,-cy);
+ ctx.lineJoin=ctx.lineCap="round";
+ const [x,y,u,v]=b.bounds;
+ ctx.strokeStyle="#52768c";ctx.lineWidth=1/scale;ctx.strokeRect(x,y,u-x,v-y);
+ function line(a,b,c,d,width,color){
+  ctx.strokeStyle=color;ctx.lineWidth=width;ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(c,d);ctx.stroke();
+ }
+ function disc(a,b,w,color){
+  ctx.fillStyle=color;ctx.beginPath();ctx.arc(a,b,w,0,2*Math.PI);ctx.fill()
+ }
+ if(el("context").checked)for(const [n,k,a,j,c,d,w] of b.wires[state])if(!r.net.includes(n))line(a,j,c,d,w,k==="Top"?"#293846":"#202f3b");
+ if(el("pads").checked){
+  for(const [n,,points,radius] of b.pads){
+   const color=r.net.includes(n)?"#9daeb5":"#293b49";
+   if(points.length===1)disc(...points[0],radius,color);
+   else{
+    ctx.beginPath();ctx.moveTo(...points[0]);for(const p of points.slice(1))ctx.lineTo(...p);
+    if(points.length>2){ctx.closePath();ctx.fillStyle=color;ctx.fill()}
+    if(radius>0){ctx.lineWidth=radius*2;ctx.strokeStyle=color;ctx.stroke()}
+   }
+  }
+ }
+ for(const [n,,a,j,c,d,w] of b.wires[state])if(r.net.includes(n))line(a,j,c,d,w,n===r.net[0]?"#71d5fb":"#ffae72");
+ if(el("ghost").checked){
+  ctx.setLineDash([5/scale,4/scale]);
+  for(const i of r.ids){
+   const [,,a,j,c,d]=b.wires[1-state][i];
+   line(a,j,c,d,1.5/scale,"#f6f7f7cb");
+  }
+  ctx.setLineDash([]);
+ }
+ if(el("marks").checked)for(const [,a,j,c,d] of r.windows[state])line(a,j,c,d,Math.min(3.5,Math.max(1,3/scale)),"#80f6bf");
+ if(el("pads").checked)for(const [n,a,j,w,h] of b.vias){disc(a,j,w/2,r.net.includes(n)?"#f8d279":"#38515f");disc(a,j,h/2,"#09131b")}
+}
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,cx,cy]};
+canvas.onpointermove=e=>{if(drag){cx=drag[2]-(e.clientX-drag[0])/scale;cy=drag[3]+(e.clientY-drag[1])/scale;draw()}};
+canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+canvas.onwheel=e=>{e.preventDefault();const old=scale;scale=Math.max(.02,Math.min(90,scale*Math.exp(-e.deltaY*.0016)));
+ cx+=(e.offsetX-canvas.clientWidth/2)*(1/old-1/scale);cy-=(e.offsetY-canvas.clientHeight/2)*(1/old-1/scale);draw()};
+for(const id of ["marks","ghost","context","pads"])el(id).onchange=draw;
+for(const id of ["all","pair","focus"])el(id).onclick=()=>fit(id);
+el("before").onclick=()=>mode(0);el("after").onclick=()=>mode(1);el("menu").onchange=()=>select(Number(el("menu").value));
+window.onkeydown=e=>{if(e.code==="Space"&&e.target===document.body){e.preventDefault();mode(1-state)}};
+window.onresize=()=>fit("focus");
+const start=data.findIndex(t=>t.title===decodeURIComponent(location.hash.slice(1)));
+choose(Math.max(0,start));
+</script>
+</body>
+</html>

@@ -37,6 +37,17 @@ def _dsn_layer(name: str) -> str:
     return name
 
 
+def _keepouts(dsn, dx, dy):
+    """Translate board-level Specctra restrictions to the same frame as pads."""
+    result = []
+    for kind, label, shape in (dsn or {}).get("keepouts", ()):
+        layer = ALL_LAYERS if shape.layer.lower() in ("pcb", "signal") else _dsn_layer(shape.layer)
+        result.append(dict(kind=kind, owner=label, layer=layer, radius=shape.radius,
+                           points=tuple((x + dx, y + dy) for x, y in shape.points),
+                           exact=shape.copper_known))
+    return result
+
+
 def _layer_sort_key(name: str):
     if name == "Top":
         return (0, 0)
@@ -231,9 +242,11 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
     layers = sorted(layer_set, key=_layer_sort_key)
 
     # ---- components ------------------------------------------------------
-    fixed = set(spec.get("fixed", {}))
+    fixed = set(spec.get("fixed", {})) | set((dsn or {}).get("locked_placements", ()))
+    fixed.update(c["des"] for c in raw["comps"] if c.get("fixed") or c.get("locked") or c.get("groupId"))
     comps = {}
     geometry_unmatched = []
+    pin_origins = {}
     for c in raw["comps"]:
         side = "Bottom" if c.get("layer") == 2 else "Top"
         bb = c["bbox"]
@@ -243,6 +256,10 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
             net = pin.get("net") or ""
             m = match(px, py, net) if dsn_pins else None
             if m:
+                # Route to the DSN contact rather than a rounded editor anchor.
+                # Duplicate designators cannot identify one physical landing.
+                key = f"{c['des']}.{pin['n']}"
+                pin_origins[key] = None if key in pin_origins else (m["x"], m["y"])
                 geometry, lays = m["geometry"], m["layers"]
                 boxes = [box for shape in geometry if (box := shape.bounds()) is not None]
                 if boxes:
@@ -324,16 +341,23 @@ def load_board(board_path: str, tracks_path: str | None = None, floorplan_path: 
         for net, ps, x, y in ses["vias"]:
             vias.append(Via(net, x - sx, y - sy, ses["via_d"].get(ps, 24.0)))
 
-    return Board(outline=outline, layers=layers, comps=comps, segs=segs, vias=vias, rules=rules, planes=planes,
+    board = Board(outline=outline, layers=layers, comps=comps, segs=segs, vias=vias, rules=rules, planes=planes,
                  diff_pairs=list(spec.get("diff_pairs", [])), routed=tracks is not None or ses is not None,
                  source={"board": board_path, "tracks": tracks_path, "floorplan": floorplan_path, "dsn": dsn_path,
                          "sch": sch_path, "spec": spec, "dsn_to_board_offset": [dsn_dx, dsn_dy],
+                         "keepouts": _keepouts(dsn, dsn_dx, dsn_dy),
+                         "dsn_pad_origins": pin_origins,
                          "pad_geometry": {"schema": "dsn-pad-copper/v1",
                                           "frame": "editor mil; DSN transforms already applied",
                                           "unmatched": geometry_unmatched,
                                           "warnings": dsn.get("geometry_warnings", []) if dsn else [],
                                           "estimated": not bool(dsn_pins)}},
                  sch={k: v for k, v in sch.items() if k in comps}, arcs=arcs)
+    if "plane_feedback" in spec:
+        from .plane_feedback import validate
+
+        board.source["plane_feedback"] = validate(spec["plane_feedback"], planes)
+    return board
 
 
 def _read_json(path):

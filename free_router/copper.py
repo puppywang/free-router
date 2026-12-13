@@ -232,19 +232,31 @@ class CopperGraph:
                         else:  # T-junction: split weights proportionally
                             self._edge(nid, f"seg:{j}:a", d + u * t.length)
                             self._edge(nid, f"seg:{j}:b", d + (1 - u) * t.length)
-                # segment-to-pad
-                for p in pads:
-                    if p.on(s.layer) and _in_rect(px, py, p.rect(), s.w / 2):
-                        self._edge(nid, f"pad:{p.key}", math.hypot(px - p.x, py - p.y))
                 # segment-to-via
                 for vi in via_ids:
                     v = b.vias[vi]
                     if math.hypot(px - v.x, py - v.y) <= v.d / 2 + s.w / 2:
                         self._edge(nid, f"via:{vi}", math.hypot(px - v.x, py - v.y))
+            # Editors can merge collinear tracks across a pad. Keep the real
+            # landing on the track even when both endpoints are outside it.
+            for p in pads:
+                for t in pad_trace_contacts(p, s):
+                    x = s.x1 + t * (s.x2 - s.x1)
+                    y = s.y1 + t * (s.y2 - s.y1)
+                    if t not in self._cuts[i]:
+                        cut = f"cut:{i}:{len(self._cuts[i])}"
+                        self._node(cut, net, (x, y))
+                        self._cuts[i][t] = cut
+                    self._edge(self._cuts[i][t], f"pad:{p.key}", math.hypot(x - p.x, y - p.y))
         for vi in via_ids:
             v = b.vias[vi]
             for p in pads:
-                if _in_rect(v.x, v.y, p.rect(), v.d / 2):
+                if p.geometry is None:
+                    touches = _in_rect(v.x, v.y, p.rect(), v.d / 2)
+                else:
+                    touches = any(d <= v.d / 2 + 1e-9 for shape in p.geometry
+                                  if (d := shape_copper_distance(shape, v.x, v.y)) is not None)
+                if touches:
                     self._edge(f"via:{vi}", f"pad:{p.key}", math.hypot(v.x - p.x, v.y - p.y))
             # a via sitting on a segment's body (not endpoint) also connects
             for i in seg_ids:

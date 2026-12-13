@@ -151,6 +151,8 @@ class PlaneMap:
         self.cell = float(cfg["si_cell_mil"])
         clr = cfg.get("si_plane_clear_mil")
         self.clear = float(board.rules.clearance if clr is None else clr)
+        if feedback := board.source.get("plane_feedback"):
+            self.clear = max(self.clear, feedback["clearance_mil"])
         x0, y0, x1, y1 = board.outline
         self.x0, self.y0 = x0, y0
         self.nx = max(1, int(math.ceil((x1 - x0) / self.cell)))
@@ -478,6 +480,14 @@ def _touch_layers(board, v, segs_by_net, pads_by_net):
     for p in pads_by_net.get(v.net, []):
         r = p.rect(v.d / 2)
         if r[0] <= v.x <= r[2] and r[1] <= v.y <= r[3]:
+            if p.geometry and all(g.copper_known for g in p.geometry):
+                from .spacing import Shape, separation
+
+                for g in p.geometry:
+                    pad = Shape(p.net, g.layer, g.points, g.radius, p.key)
+                    if separation(pad, Shape(v.net, g.layer, ((v.x, v.y),), v.d / 2, v.net)) <= 1e-7:
+                        lays.update(board.layers if g.layer == "*" else [g.layer])
+                continue
             lays |= set(board.layers) if p.through else set(p.layers)
     return lays
 
@@ -491,6 +501,37 @@ def _plane_net_near(pm, layer, x, y, r):
         if len(lab):
             return pm.nets[int(np.bincount(lab).argmax())]
     return None
+
+
+def return_via_subset(paths, sites, plane_net, plane_layers):
+    """Choose indices from a mutually legal set of via sites on verified planes.
+
+    Preserve the best achievable worst return distance, then minimize via count
+    by exact set cover. The caller must recheck the selected sites in the editor.
+    """
+    targets = [p for p in paths if p["missing"] and p["need"] == "via"
+               and p["plane_nets"] == [plane_net]]
+    if not targets:
+        return []
+    if len(targets) > 16 or len(sites) > 128:
+        raise ValueError("Split large return problems into local groups")
+    distances = []
+    for p in targets:
+        if not {x.split("/", 1)[0] for x in p["refs"]}.issubset(plane_layers):
+            raise ValueError("Return site planes do not cover the signal references")
+        row = [math.dist(p["at"], site) for site in sites]
+        if any(not math.isfinite(d) for d in row) or min(row, default=math.inf) > p["limit_mil"]:
+            raise ValueError(f"No eligible return site for {p['net']}")
+        distances.append(row)
+    worst = max(map(min, distances))
+    best = {0: ()}
+    for i, column in enumerate(zip(*distances)):
+        mask = sum(1 << j for j, d in enumerate(column) if d <= min(worst, targets[j]["limit_mil"]))
+        for covered, used in list(best.items()):
+            new = mask | covered
+            if new not in best or len(used) + 1 < len(best[new]):
+                best[new] = used + (i,)
+    return list(best[(1 << len(targets)) - 1])
 
 
 def check_return_path(board: Board, pm: PlaneMap, refmap: dict, classes: dict, cfg: dict) -> list:
@@ -668,7 +709,7 @@ def check_stubs(board: Board, classes: dict, cfg: dict) -> dict:
                 continue
             i, end = nid.split(":")[1:]
             other = f"seg:{i}:{'b' if end == 'a' else 'a'}"
-            if any(y != other for y, _, _ in nb):
+            if any(y != other and not y.startswith(f"cut:{i}:") for y, _, _ in nb):
                 continue
             d = dist.get(nid)
             if d is not None and d * MIL2MM > thr:
@@ -697,10 +738,74 @@ def check_stubs(board: Board, classes: dict, cfg: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- 4. diff pairs
-def _samples(s, step):
-    n = max(1, int(s.length // step))
-    t = (np.arange(n) + 0.5) / n
-    return s.x1 + t * (s.x2 - s.x1), s.y1 + t * (s.y2 - s.y1), s.length / n
+def _coverage_intervals(s, others, pads, gap, breakout):
+    """Intervals on the supporting line of a chord, before clipping and union.
+
+    Work in distance along the chord. An arc's chord inherits its share of the arc
+    length. Each capsule consists of an oriented rectangle and two end discs.
+    """
+    x, y = s.x1, s.y1
+    length = math.hypot(s.x2 - x, s.y2 - y)
+    if length == 0:
+        return 0., []
+    ux, uy = (s.x2 - x) / length, (s.y2 - y) / length
+    covered = []
+
+    def disc(cx, cy, radius):
+        dx, dy = cx - x, cy - y
+        det = radius**2 - (dx*uy - dy*ux)**2
+        if det > 0:
+            delta, centre = math.sqrt(det), dx*ux + dy*uy
+            covered.append((centre - delta, centre + delta))
+
+    for px, py in pads:
+        disc(px, py, breakout)
+    for t in others:
+        if t.layer != s.layer:
+            continue
+        disc(t.x1, t.y1, gap)
+        dx, dy = t.x2 - t.x1, t.y2 - t.y1
+        size = math.hypot(dx, dy)
+        if not size:
+            continue
+        disc(t.x2, t.y2, gap)
+        vx, vy = dx / size, dy / size
+        a, b = x - t.x1, y - t.y1
+        lo, hi = 0., length
+        for base, slope, left, right in (
+                (a*vx + b*vy, ux*vx + uy*vy, 0., size),
+                (a*vy - b*vx, ux*vy - uy*vx, -gap, gap)):
+            if abs(slope) < 1e-12:
+                if base < left - 1e-9 or base > right + 1e-9:
+                    break
+            else:
+                t1, t2 = (left - base) / slope, (right - base) / slope
+                lo, hi = max(lo, min(t1, t2)), min(hi, max(t1, t2))
+        else:
+            if hi > lo:
+                covered.append((lo, hi))
+
+    return length, covered
+
+
+def _uncoupled(s, others, pads, gap, breakout):
+    """Uncovered length of one centreline after union of partner capsules and pad discs."""
+    length, covered = _coverage_intervals(s, others, pads, gap, breakout)
+    if not length:
+        return 0., None
+    x, y = s.x1, s.y1
+    ux, uy = (s.x2 - x) / length, (s.y2 - y) / length
+    cursor, total, spot = 0., 0., None
+    covered.append((length, length))
+    for lo, hi in sorted(covered):
+        if lo > cursor + 1e-9:
+            total += lo - cursor
+            d = (lo + cursor) / 2
+            spot = spot or (x + ux*d, y + uy*d)
+        cursor = max(cursor, hi)
+        if cursor >= length:
+            break
+    return total * s.length / length, spot
 
 
 def check_diffpairs(board: Board, classes: dict, cfg: dict) -> list:
@@ -729,31 +834,21 @@ def check_diffpairs(board: Board, classes: dict, cfg: dict) -> list:
                     if min((math.hypot(v.x - u.x, v.y - u.y) for u in b), default=math.inf) > vd]
         gap = 2 * pitch + 4
         pads = [(p.x, p.y) for n in (P, N) for p in nets.get(n, [])]
-        pa = np.array(pads) if pads else np.zeros((0, 2))
         bo = float(cfg["si_breakout_mil"])
         mid, spots = 0.0, []
         for legs, others in ((sp, sn), (sn, sp)):
             for s in legs:
-                xs, ys, w = _samples(s, 10.0)
-                same = [t for t in others if t.layer == s.layer]
-                if same:
-                    dmin = np.min(np.stack([_seg_dist(xs, ys, t.x1, t.y1, t.x2, t.y2) for t in same]), axis=0)
-                else:
-                    dmin = np.full(xs.shape, np.inf)
-                far = np.ones(xs.shape, bool) if not len(pa) else \
-                    (np.min((xs[:, None] - pa[None, :, 0]) ** 2 + (ys[:, None] - pa[None, :, 1]) ** 2, axis=1) > bo * bo)
-                m = (dmin > gap) & far
-                if m.any():
-                    mid += float(m.sum()) * w
-                    k = int(np.argmax(m))
-                    spots.append((float(xs[k]), float(ys[k])))
+                free, spot = _uncoupled(s, others, pads, gap, bo)
+                mid += free
+                if spot is not None:
+                    spots.append(spot)
         mid_mm = mid / 2 * MIL2MM  # both legs counted: per-pair length
         out.append({"p": P, "n": N, "class": classes[P]["class"], "weight": classes[P]["weight"],
                     "layer_mismatch_mm": round(mismatch, 2),
                     "len_by_layer_mm": {l: [round(lay_p[l] * MIL2MM, 1), round(lay_n[l] * MIL2MM, 1)]
                                         for l in sorted(set(lay_p) | set(lay_n), key=board.layers.index)},
                     "unpaired_vias": [(round(x, 1), round(y, 1), n) for x, y, n in unpaired],
-                    "uncoupled_mid_mm": round(mid_mm, 2), "uncoupled_at": spots[:5],
+                    "uncoupled_mid_mm": round(mid_mm, 6), "uncoupled_at": spots[:5],
                     "multidrop": len(nets.get(P, [])) > 2 or len(nets.get(N, [])) > 2})
     return out
 
@@ -775,6 +870,8 @@ def run_si(board: Board, cfg: dict | None = None) -> dict:
     """All SI checks on a routed board -> {"metrics", "issues", "nets", "layers", "notes", ...}."""
     spec = (board.source or {}).get("spec") or {}
     cfg = {**SI_DEFAULTS, **(spec.get("analysis") or {}), **(cfg or {})}
+    if feedback := board.source.get("plane_feedback"):
+        cfg["si_plane_clear_mil"] = max(cfg.get("si_plane_clear_mil") or 0, feedback["clearance_mil"])
     res = {"enabled": True, "notes": [], "issues": []}
     if not board.routed or not board.segs:
         res.update({"enabled": False, "notes": ["没有布线：跳过信号完整性检查"], "metrics": None})

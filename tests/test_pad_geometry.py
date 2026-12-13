@@ -2,8 +2,8 @@
 import math
 import unittest
 
-from free_router.copper import pad_copper_distance, pad_trace_contacts
-from free_router.model import Pad, PadShape, Seg
+from free_router.copper import CopperGraph, pad_copper_distance, pad_trace_contacts
+from free_router.model import Board, Comp, Pad, PadShape, Seg, Via
 
 
 def diamond_pad():
@@ -14,6 +14,24 @@ def diamond_pad():
 
 
 class ExactPadGeometry(unittest.TestCase):
+    def test_graph_splits_a_merged_segment_at_interior_pad(self):
+        pad = diamond_pad()
+        end = Pad("U1", "2", "N", 40, 0)
+        c = Comp("U1", "", 0, 0, 0, (-20, -20, 50, 20), [pad, end])
+        b = Board((-100, -100, 100, 100), ["Top"], {"U1": c},
+                  segs=[Seg("N", "Top", -40, 0, 40, 0, 4)])
+        g = CopperGraph(b)
+        self.assertEqual(len(g.islands("N")), 1)
+        self.assertAlmostEqual(g.pad_path(pad, end)[0], 40.0)
+        self.assertAlmostEqual(g.shortest("seg:0:a", lambda n: n == "seg:0:b")[0], 80.0)
+
+    def test_rotated_pad_corner_does_not_connect_via_or_line(self):
+        pad = diamond_pad()
+        c = Comp("U1", "", 0, 0, 0, (-20, -20, 20, 20), [pad])
+        b = Board((-100, -100, 100, 100), ["Top"], {"U1": c},
+                  segs=[Seg("N", "Top", 12, 14, 40, 14, 4)], vias=[Via("N", -12, -14, 6, 3)])
+        self.assertEqual(len(CopperGraph(b).islands("N")), 3)
+
     def test_distance_uses_the_rotated_outline(self):
         pad = diamond_pad()
         self.assertEqual(pad_copper_distance(pad, "Top", 0.0, 0.0), 0.0)

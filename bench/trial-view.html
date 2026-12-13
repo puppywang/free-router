@@ -1,0 +1,1269 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>free-router · 整板布线复核</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101b23;color:#e4eef1;font:14px/1.55 system-ui,'Microsoft YaHei',sans-serif}
+main{min-height:100vh;display:grid;grid-template-columns: minmax(0,1fr) 340px}
+aside{padding:22px 24px;border-left:1px solid #324653;background:#162731;max-height:100vh;overflow:auto}
+small,p{color:#adc2ca}
+small{letter-spacing:.04em}h1{font-size:21px;margin:.3em 0;text-wrap:balance}
+h2{font-size:14px;color:#a7ddcf;letter-spacing:.04em;margin:18px 0 6px}
+select,button{font:inherit;border:1px solid #45606f;border-radius:6px;background:#0f202a;color:#eef8fb;padding:6px}
+select{width:100%}button,label{cursor:pointer}
+label{display:inline-block;margin:3px 12px 4px 0}
+input{vertical-align:middle;accent-color:#98eee4;margin:0 5px 2px 0}
+#details,#summary,#checks{white-space:pre-line;font-variant-numeric:tabular-nums}
+#transitionNav{margin:10px 0;color:#a7ddcf}
+#transitionNav button{display:block;margin:5px 0;width:100%;font-size:13px;text-align:left;font-variant-numeric:tabular-nums}
+#details{margin-top:10px}#summary{font-size:15px}
+#motion{border-block:1px solid #39555e;margin:14px 0;padding-bottom:10px}
+#motion h2{display:flex;justify-content:space-between;align-items:center;margin-top:10px}
+#motion button{padding:2px 9px;font-weight:400}
+#shifts{font-variant-numeric:tabular-nums;white-space:pre-line}
+#returnInfo{font-variant-numeric:tabular-nums;white-space:pre-line;color:#ace5dc;margin:8px 0}
+#stitchNav button,#joint,#steps,#turn{margin:5px 0;color:#74e6ff;width:100%}
+#turnInfo{font-variant-numeric:tabular-nums;white-space:pre-line;color:#acdbe6;font-size:13px}
+#motion label{margin-top:8px;font-size:13px}
+#motion .old{color:#ffcf79}#motion .new{color:#79f4ca}
+#increases{margin-top:12px;color:#ffcf94}
+#increases summary{cursor:pointer}
+#increases button{display:block;white-space:pre-line;text-align:left;width:100%;font-size:13px;margin:6px 0}
+#supply{margin-top:10px;color:#ffc48a}
+#supply summary{cursor:pointer}
+#supply pre{white-space:pre-line;font:13px/1.65 system-ui,'Microsoft YaHei',sans-serif;color:#dbe7eb}
+#stamp{font:12px/1.5 monospace;word-break:break-all}
+#surface{height:100vh;min-height:360px;position:relative}
+canvas{width:100%;height:100%;touch-action:none;cursor:grab;display:block}
+canvas:active{cursor:grabbing}
+nav{position:absolute;bottom:12px;left:15px;display:flex;align-items:center;gap:9px}
+nav span{padding:4px;background:#101b23df}
+#checks{font-size:13px}
+#switcher{margin:8px 0 12px}
+#switcher button{padding:5px 11px;margin-right:6px}
+#switcher button[aria-pressed=true]{background:#a7ddcf;color:#132830}
+#difference{color:#a7ddcf;margin-top:5px;white-space:pre-line}
+hr{border:0;border-bottom:1px solid #314854;margin:19px 0}
+@media(max-width:800px){main{display:block}#surface{height:65vh}aside{max-height:none;border:0;padding:15px 20px}}
+</style>
+</head>
+<body>
+<main>
+<div id="surface">
+<canvas id="pcb" aria-label="板框、焊盘、走线和过孔，顶视图"></canvas>
+<nav><button id="fit">整板</button><button id="focus">定位所选</button><span id="readout">滚轮缩放 · 拖动平移</span></nav>
+</div>
+<aside>
+<small>FREE-ROUTER　 /　 OFFLINE</small>
+<h1>整板布线复核</h1>
+<div id="switcher" hidden>
+<button id="before">优化前</button><button id="after">优化后</button>
+<div id="difference"></div>
+</div>
+<div id="summary"></div>
+<section id="voidPanel" hidden>
+<h2>地平面避空估算 · mil</h2>
+<div id="voidMetrics" style="white-space:pre-line"></div>
+<select id="voidSite" aria-label="定位最小避空余量"></select>
+<label><input id="showVoids" type="checkbox">橙色圆圈显示非地过孔避空</label>
+<p>余量按走线边缘或地孔焊环计算。负值表示局部重叠。新板仍需编辑器重铺铜复核。</p>
+</section>
+<details id="increases" hidden><summary></summary></details>
+<section id="returnPanel" hidden>
+<h2>回流距离 · mil</h2>
+<div id="returnInfo"></div>
+<select id="jumpReturn" aria-label="定位换层点"></select>
+<div id="stitchNav"></div>
+<button id="turn" hidden></button>
+<div id="turnInfo" hidden></div>
+<button id="joint" hidden></button>
+<button id="steps" hidden></button>
+<label><input id="showReturns" type="checkbox" checked>虚线连接最近的回流点</label>
+</section>
+<details id="supply" hidden><summary></summary><pre></pre></details>
+<h2>选择差分对或网络</h2>
+<select id="net" aria-label="选择差分对或网络"></select>
+<div id="transitionNav" hidden></div>
+<div id="details"></div>
+<section id="motion" hidden>
+<h2>器件位置调整<button id="locate">定位移件</button></h2>
+<select id="placementChoice" aria-label="选择移件通道" hidden></select>
+<div id="shifts"></div>
+<label><input id="showMoves" type="checkbox" checked>显示位置框　<span class="old">虚线为原位</span> · <span class="new">实线为现位</span></label>
+<div id="backoff" hidden>
+<label style="color:#ff96ac"><input id="showTrials" type="checkbox" checked>红框显示未布通的试放位置</label>
+<div id="trialReason" style="white-space:pre-line"></div>
+</div>
+</section>
+<h2>信号层</h2>
+<div id="layers"></div>
+<label><input id="pads" type="checkbox" checked>焊盘</label>
+<label><input id="holes" type="checkbox" checked>过孔</label>
+<label><input id="context" type="checkbox" checked>周围布线</label>
+<h2>冻结导入检查</h2>
+<div id="checks"></div>
+<hr>
+<p id="note">尺寸与路径长度单位为 mm。长度包含换层孔壁。图中显示导出走线和焊盘，内层参考平面未绘制。仍需在编辑器重铺铜和检查设计规则。</p>
+<small>走线文件 SHA-256</small>
+<p id="stamp"></p>
+</aside>
+</main>
+<script>
+"use strict";
+const views=/*BOARD_DATA*/null;
+let board=views.after;
+const el=id=>document.getElementById(id);
+const detail=views.choice?{}:views.after;
+const guard=detail.return_guard;
+const localFit=!guard&&detail.reference_fit;
+const prefixFit=guard||localFit||detail.prefix_fit;
+const transition=!prefixFit&&detail.transition_fit;
+const layerFit=prefixFit||transition||detail.layer_fit;
+const reuse=!layerFit&&detail.exchange;
+const corner=!layerFit&&!reuse&&detail.corner;
+const slides=!layerFit&&!reuse&&(!corner||views.total)&&detail.slides;
+const joint=!layerFit&&!reuse&&(!(corner||slides)||views.total)&&detail.corridor;
+const bypass=views.bypass;
+const repairView=views.jointReturn;
+const plan=repairView||bypass||views.total||layerFit||reuse||corner||slides||joint||detail.balance;
+const immediate=plan&&views.before?.sha===plan.before_sha256;
+const measures=plan?.readings||[];
+const returning=()=>board===views.after?"after":"before";
+if(measures.length){
+ el("returnPanel").hidden=false;
+ el("jumpReturn").add(new Option("定位换层点 · 按原距离排序",""));
+ for(const i of measures.map((_,i)=>i).sort((a,b)=>measures[b].old_mil-measures[a].old_mil)){
+  const r=measures[i];
+  el("jumpReturn").add(new Option(r.net+"　"+r.old_mil.toFixed(1)+" → "+r.new_mil.toFixed(1),String(i)));
+ }
+}
+const canvas=el("pcb"), ctx=canvas.getContext("2d");
+const fmt=(x,n=4)=>Number(x).toFixed(n);
+const [x0,y0,x1,y1]=board.bounds;
+const sizes=[x1-x0,y1-y0];
+const palette=["#ff9079","#65d5ee","#e9c973","#a399fa","#75e6ac","#ef8ada"];
+const layers=board.layers.filter(k=>[board,views.before].some(b=>b&&b.wires.some(w=>w[1]===k)));
+const colors={}, visible=new Set(layers);
+let x=(x0+x1)/2,y=(y0+y1)/2,zoom=1,base=1,active=new Set(),drag=null;
+function selectedAlignment(){
+ return board.alignments?.find(a=>a.failed===el("placementChoice").value);
+}
+function positionInfo(){
+  const a=selectedAlignment(),rows=[];
+  const retry=board.backoff;
+  el("backoff").hidden=!retry||(a&&!a.refs.some(r=>retry.refs.includes(r)));
+  if(!el("backoff").hidden){
+   const trials=retry.steps.map(s=>{
+    const why=s.reasons.join("、").replace("No ground launch at ","无接地出口 ").replace("Failed to connect ordinary signal ","未布通 ");
+    return "尝试 "+fmt(Math.hypot(...s.previous),1)+" mil　"+(why||"求解未通过");
+   });
+   trials.push("最大串联差 "+fmt(retry.before,5)+" → "+fmt(retry.after,5)+" mm");
+   el("trialReason").textContent=trials.join("\n");
+  }
+  if(a){
+   if(a.strategy==="centre"){
+    if(a.pressure)rows.push("移件前通道差 "+fmt(a.pressure.skew_mm,4)+" / "+fmt(a.pressure.max_skew_mm,3)+" mm");
+    rows.push(a.signal+" 搜索命中 "+a.failed+" 铜线 "+a.hits+" 次");
+    rows.push(a.endpoint+"　横向中心偏差（mil）");
+   }else{
+    if(a.strategy==="batch")rows.push(a.probe_checks==null?"联合调整 · 首个受阻通道":"联合调整 · 预查 "+a.probe_checks+" 次");
+    rows.push(a.pairs.join(" / ")+"　纵向错位（mil）");
+   }
+   rows.push(fmt(Math.max(...a.before_mil),2)+" → "+fmt(Math.max(...a.after_mil),2)+"　每颗限移 "+fmt(a.radius_mil,1));
+   if(a.centring){
+    const c=a.centring;
+    if(c.pressure)rows.push("移件前通道差 "+fmt(c.pressure.skew_mm,4)+" / "+fmt(c.pressure.max_skew_mm,3)+" mm");
+    rows.push(c.signal+" 搜索命中 "+c.failed+" 铜线 "+c.hits+" 次");
+    rows.push(c.endpoint+" 横向偏差 "+fmt(c.before_mil[0],2)+" → "+fmt(c.after_mil[0],2)+" mil");
+   }
+  }
+  for(const m of board.moves){
+   if(a&&!a.refs.includes(m.ref))continue;
+   const shift=[m.dx,m.dy].map((v,i)=>Math.abs(v)<1e-7?"":(i?"Y":"X")+(v<0?" −":" +")+fmt(Math.abs(v),2));
+   rows.push(m.ref+"　"+shift.filter(Boolean).join("　")+" mil");
+  }
+  if(a)for(const ref of a.refs)if(!board.moves.some(m=>m.ref===ref))rows.push(ref+"　位置保持");
+  el("shifts").textContent=rows.join("\n");
+}
+function updateSummary(){
+ if(plan){
+  el("returnPanel").hidden=board!==views.after&&!immediate;
+  const shorter=measures.filter(r=>r.new_mil<r.old_mil-1e-6).length;
+  const peak=key=>fmt(Math.max(...measures.map(r=>r[key])),1);
+  el("returnInfo").textContent=(repairView?"全板最远 ":"最远 ")+peak("old_mil")+" → "+peak("new_mil")+"　"+shorter+" / "+measures.length+" 处缩短";
+ }
+ el("motion").hidden=!board.moves?.length;
+ if(!el("motion").hidden){
+  const list=el("placementChoice");
+  list.replaceChildren();
+  list.hidden=!(board.alignments?.length>1);
+  for(const [i,a] of (board.alignments||[]).entries()){
+   list.add(new Option((i+1)+"　"+a.failed+" · "+a.refs.join(" / "),a.failed));
+  }
+  positionInfo();
+ }
+ const supply=el("supply");
+ supply.hidden=!board.bus?.switch_access;
+ if(!supply.hidden){
+  const {before,after}=board.bus.switch_access;
+  const over=board.bus.bypass.filter(v=>v.after_mil>v.limit_mil);
+  supply.querySelector("summary").textContent="开关供电复核 · "+over.length+" 项距离超参考值";
+  const rows=["供电焊盘直线距离 / 参考值，mil"];
+  for(const v of board.bus.bypass){
+   const src=v.source==="schematic"?"原理图邻近":"PCB 邻近";
+   rows.push(src+"　"+v.ref+" → "+v.pin+"　"+fmt(v.after_mil,1)+" / "+fmt(v.limit_mil,0));
+  }
+  rows.push("", "开关引脚的平面铜长，优化前 → 后，mm");
+  const show=v=>v?.planar_mm==null?"未追踪":fmt(v.planar_mm,2);
+  for(const k of Object.keys(after).sort()){
+   const v=after[k];
+   const end=v.kind==="plated"?"首个孔":(v.contact||"电容").replace("pad:","");
+   rows.push(k+" "+v.net+" 至"+end+"　"+show(before[k])+" → "+show(v));
+  }
+  rows.push("电容按同网最短路径查找。邻近关系与路径长度仅供布局复核。");
+  if(board.bus.alternatives.length){
+   rows.push("","候选布局 · 两路中较长的一路 / 全板过孔");
+   for(const r of board.bus.alternatives){
+    const num=Number(r.candidate.split("-")[1])+1;
+    const label=r.mode==="whole"?"整网重布":"保留分段";
+    rows.push((r.candidate===board.bus.selected?"✓ ":"")+"布局 "+num+" · "+label+"　"+fmt(r.rail.longest_mm,2)+" mm / "+r.score.vias+" 孔");
+   }
+  }
+  supply.querySelector("pre").textContent=rows.join("\n");
+ }
+el("stamp").textContent=board.sha;
+el("summary").textContent=fmt(sizes[0]*.0254,2)+" × "+fmt(sizes[1]*.0254,2)+" mm　"+board.layers.length+" 层\n"+board.nets.length+" 网 · "+board.wires.length+" 段 · "+board.holes.length+" 孔";
+const voids=board.antipads;
+el("voidPanel").hidden=!voids;
+if(voids){
+ const picker=el("voidSite");
+ picker.replaceChildren(new Option("定位最小余量 · 从小到大",""));
+ const pairs=voids.sites.filter(q=>q.pair);
+ const margin=pairs.length?fmt(pairs[0].margin,3):"—";
+ el("voidMetrics").textContent="实测避空 "+fmt(voids.gap,2)+" · "+(voids.full?"整线宽约束":"中心线约束")+
+  "\n"+voids.ground_count+" 个地孔 · 最小余量 "+fmt(voids.ground_margin,3)+"\n差分线边缘最小余量 "+margin;
+ voids.sites.forEach((q,i)=>picker.add(new Option((q.pair||voids.ground_net)+" / "+board.holes[q.via][0]+"　"+fmt(q.margin,3),String(i))));
+ picker.onchange=()=>{
+  const q=voids.sites[picker.value];
+  if(!q)return;
+  menu.value=q.pair?"p"+q.pair:"n"+voids.ground_net;
+  el("showVoids").checked=true;el("holes").checked=true;el("showReturns").checked=false;
+  select();
+  const [,a,b]=board.holes[q.via];x=a;y=b;
+  zoom=Math.min(canvas.clientWidth,canvas.clientHeight)/140;
+  draw();
+ };
+}
+const modes={raw:"原始导入",registered:"端点配准",bodies:"铜体接触",physical:"原尺寸",expanded:"机械孔放大"};
+el("checks").textContent=Object.entries(board.checks).map(([k,v])=>modes[k]+"　"+v[0]+" 未连　"+v[1]+" 违规").join("\n");
+if(board.link){
+ document.querySelector("h1").textContent=board.link.title;
+ el("checks").textContent+="\n放大模型与空板的孔间距告警一致";
+ if(!board.bus)el("checks").textContent+="\n其他网络 SI 提示 "+board.link.issues+" 条";
+ el("note").textContent="长度按铜线中心线计算，含焊盘内走线，单位 mm。未计器件内部延时。图中省略覆铜，仍需在编辑器重铺铜和检查设计规则。";
+ if(board.bus){
+  const m=board.bus.score;
+  el("summary").textContent+="\nSI 提示 "+m.issues+" 条 · 回流缺口 "+m.missing_returns+" 处";
+  el("note").textContent="CAN 长度是各网络平面走线总长，不含孔壁。优化后的逐站差值按起点到各焊盘的中心线计算。图中省略覆铜，仍需编辑器重铺铜与原生 DRC。";
+  if(Object.values(board.bus.rows).some(r=>r.contacts))el("note").textContent="接触点差按驱动端到各焊盘的铜连通图最短路径比较。中心线差按布线顶点计算。均不含孔壁。图中省略覆铜，仍需编辑器重铺铜和原生 DRC。";
+ }
+}
+}
+if(views.before){
+ el("switcher").hidden=false;
+ const viaDelta=views.after.holes.length-views.before.holes.length;
+ const count=views.after.adjustments.length;
+ el("difference").textContent=views.changed.join("、")+"　过孔变化 "+(viaDelta>0?"+":"")+viaDelta+(count?"　移动 "+count+" 个地孔":"");
+ if(immediate&&!bypass&&!repairView)el("difference").textContent=guard
+  ? guard.groups.map(g=>g.pair+" 最远回流 "+fmt(g.before_mil,2)+" → "+fmt(g.after_mil,2)+" mil").join("\n")
+  : localFit
+  ? [...localFit.participants,...(localFit.ordinary||[])].join("、")+"　联合调整线孔间距\n改动 "+localFit.lines.length+" 段，移动 "+localFit.vias.length+" 孔 · 孔数不变"
+  : transition
+  ? transition.groups.map(g=>g.pair).join("、")+"　换层走线重构\n新增 "+transition.added.length+" 段 · 总长和孔数不变"
+  : layerFit
+  ? layerFit.groups.map(g=>g.pair).join("、")+(prefixFit?"　换层点累计差缩小":"　分层长度差缩小")+"\n整板缩短 "+fmt(layerFit.lengths.flatMap(r=>r.saved_mm).reduce((x,y)=>x+y,0),3)+" mm · 孔数不变"
+  : reuse
+  ? reuse.events.length+" 个信号过孔转为回流孔，整板孔数不变"
+  : corner
+  ? corner.pair+" 联合调整换层转角 · 总孔数变化 "+viaDelta
+  : joint
+  ? joint.blocker+" 两线各缩短 "+fmt(joint.saved_per_leg_mm,3)+" mm，"+joint.target+" 共用回流孔移近"
+  : slides ? views.changed.join("、")+"　"+slides.groups.length+" 组成对过孔平移，端点长度不变"
+  : "重排 "+plan.changes.length+" 个回流孔，信号线保持原样";
+ if(repairView){
+  document.querySelector("h1").textContent="三对差分线联合重布";
+  el("before").textContent="重布前";
+  el("after").textContent="联合重布后";
+  const [old,now,limit]=repairView.peaks;
+  el("difference").textContent=[
+   repairView.pair+" 最远回流 "+fmt(old,2)+" → "+fmt(now,2)+" mil",
+   "严格版 "+fmt(limit,2)+" mil · 新增 1 个地孔",
+   "整板缩短 "+fmt(repairView.saved,3)+" mm"
+  ].join("\n");
+ }
+ if(bypass){
+  document.querySelector("h1").textContent="旁路电容与回流地孔";
+  el("before").textContent="固定布局";
+  el("after").textContent="布局优化后";
+  el("difference").textContent=[
+   bypass.pair+" 最远回流 "+fmt(bypass.old,3)+" → "+fmt(bypass.peak,3)+" mil",
+   "严格版 "+fmt(bypass.strict,3)+" mil · 差分走线不变",
+   "整板缩短 "+fmt(bypass.saved,3)+" mm · 孔数不变"
+  ].join("\n");
+ }
+ if(views.choice){
+  const {strict:a,selected:b}=views.choice;
+  const delta=(k,n=0)=>fmt(a[k],n)+" → "+fmt(b[k],n);
+  document.querySelector("h1").textContent="同一布局 · 两种走线";
+  el("before").textContent="严格重布";
+  el("after").textContent="自动择优";
+  el("difference").textContent=[
+   "整板过孔 "+delta("vias")+"　差分换层 "+delta("transitions"),
+   "最远回流 "+delta("return_mil",1)+" mil",
+   "点对点差分总长 "+delta("differential_mm",2)+" mm",
+   "整板走线 "+delta("copper_mm",2)+" mm",
+   "最大累计差 "+delta("accumulated_mm",4)+" mm"
+  ].join("\n");
+ }
+ if(immediate&&guard){
+  document.querySelector("h1").textContent="差分对与回流地孔";
+  el("before").textContent="优化前";
+  el("after").textContent="优化后";
+  el("difference").textContent+="\n改动 "+guard.lines.length+" 段，移动 "+guard.vias.length+" 孔 · 孔数不变";
+ }
+ if(immediate&&localFit?.regions){
+  el("before").textContent="局部调整前";
+  el("after").textContent="调整后";
+  el("difference").textContent=localFit.regions.length+" 个冲突组 · "+localFit.sites.length+
+   " 处线孔冲突\n改动 "+localFit.lines.length+" 段，移动 "+localFit.vias.length+" 孔 · 孔数不变";
+ }
+ if(views.total)el("difference").textContent=plan.count+" 步联合优化 · 总孔数变化 "+viaDelta;
+ if(board.bus){
+  const diff=views.after.bus.score.wire_mm-views.before.bus.score.wire_mm;
+  el("difference").textContent="过孔 "+(viaDelta>0?"+":"")+viaDelta+"　平面线长 "+(diff>0?"+":"")+fmt(diff,2)+" mm";
+  if(views.feeds){
+   const f=views.feeds;
+   el("difference").textContent="最远接入 "+f.worst_mil.map(x=>fmt(x,2)).join(" → ")+" mil\n"+f.improved+" / "+f.arrivals+" 项缩短 · 总孔数不变";
+  }
+  if(board.bus.port){
+   el("before").textContent="原通道";
+   el("after").textContent="联合重布";
+   el("difference").textContent="两组差分线缩短 "+fmt(views.before.bus.port.wire_mm-views.after.bus.port.wire_mm,2)+" mm\n整板"+el("difference").textContent;
+  }
+ }
+ for(const mode of ["before","after"]){
+  el(mode).setAttribute("aria-pressed",String(mode==="after"));
+  el(mode).onclick=()=>{
+   board=views[mode];
+   for(const k of ["before","after"])el(k).setAttribute("aria-pressed",String(k===mode));
+   updateSummary();select();
+  };
+ }
+}
+updateSummary();
+for (const [i,k] of layers.entries()){
+ const label=document.createElement("label"),input=document.createElement("input");
+ input.type="checkbox";input.checked=true;
+ colors[k]=palette[i%palette.length];label.style.color=colors[k];input.style.accentColor=colors[k];
+ label.append(input,document.createTextNode(k));el("layers").append(label);
+ input.onchange=()=>{input.checked?visible.add(k):visible.delete(k);draw()};
+}
+const menu=el("net");
+const selectedPocket=()=>board.pockets?.[menu.value],selectedRepair=()=>board.repairs?.[menu.value];
+const supportColors=["#ffab64","#b594ff","#5ce5a1"];
+menu.add(new Option("全部网络",""));
+const hasEnvelope=board.envelope&&(!views.before||views.before.envelope);
+const repairs=[];
+if(localFit&&(!views.before||immediate)){
+ for(const [idx,site] of localFit.sites.entries()){
+  const [net,layer]=board.wires[site.line];
+  let record=repairs.find(r=>r.via===site.via&&r.track===net&&r.layer===layer);
+  if(!record){
+   const region=1+(localFit.regions?.findIndex(indices=>indices.includes(idx))??-1);
+   record={track:net,layer,via:site.via,lines:[],region};
+   repairs.push(record);
+   menu.add(new Option((region?"组 "+region+" · 位置 ":"冲突 ")+repairs.length+" · "+net+" / "+board.holes[site.via][0],"local-"+repairs.length));
+  }
+  record.lines.push(site);
+ }
+}
+function selectedEnvelope(){
+ if(menu.value==="envelope")return board.envelope;
+ if(!menu.value.startsWith("local-"))return;
+ const r=repairs[Number(menu.value.slice(6))-1];
+ if(!r)return;
+ const [via,u,v,d]=board.holes[r.via],limit=views.after.envelope.limit;
+ const lines=r.lines.map(s=>board.wires[s.line]);
+ const [before,after]=["before_mil","after_mil"].map(k=>Math.min(...r.lines.map(s=>s[k])));
+ return {local:true,region:r.region,layer:r.layer,track:r.track,via,at:[u,v],limit,measured:board===views.before?before:after,
+         radius:limit+(d+lines[0][6])/2,paths:lines.map(w=>[w.slice(2,4),w.slice(4,6)]),before,after};
+}
+if(hasEnvelope)menu.add(new Option("最小异网线孔间距 · 八边形","envelope"));
+if(reuse)for(const r of reuse.paths)menu.add(new Option("减少过孔 · "+r.signal,"reuse-"+r.signal));
+if(!views.before){
+ for(const [k,e] of Object.entries(board.pockets||{}))menu.add(new Option("解析孔位 · "+e.pin,k));
+ for(const [k,e] of Object.entries(board.repairs||{}))menu.add(new Option("接地出线 · "+e.pins.join(" / "),k));
+ for(const [k,e] of Object.entries(board.cuts||{}))menu.add(new Option("按路径拆线 · "+e.failed,k));
+ for(const [k,e] of Object.entries(board.exchanges||{}))menu.add(new Option("地孔让位 · "+e.signal,k));
+}
+const selectedFeed=()=>menu.value.startsWith("feed-")?views.feeds?.contacts[menu.value.slice(5)]:null;
+const selectedCut=()=>board.cuts?.[menu.value];
+const selectedExchange=()=>board.exchanges?.[menu.value];
+if(board.bus){
+ for(const pad of Object.keys(views.feeds?.contacts||{}))menu.add(new Option(pad+" · "+views.feeds.contacts[pad].after[0].plane+" 接入孔","feed-"+pad));
+ if(board.bus.port)menu.add(new Option(board.bus.port.connector+" · 两组差分线联合重布","ports"));
+ for(const [key,r] of Object.entries(board.bus.rows)){
+  menu.add(new Option(r.legs.map(v=>v.net).join(" / "),"b"+key));
+ }
+ for(const n of board.bus.clocks)menu.add(new Option(n+" 换层与回流","n"+n));
+}
+if(board.link)menu.add(new Option("USB 全链路 · 正反插","full"));
+if(board.link?.clock)menu.add(new Option("晶振与负载电容","clock"));
+for(const k of Object.keys(board.pairs).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}))){
+ const row=board.pairs[k][0];menu.add(new Option(k+"　"+row[1].net+" / "+row[2].net,"p"+k));
+}
+for(const name of board.nets)if(!board.bus?.clocks.includes(name))menu.add(new Option(name,"n"+name));
+function zoomTransition(group,i){
+ const points=[];
+ for(const row of [group.before,group.after])for(const k of ["p","n"]){
+  const t=row.path[k].transitions[i];
+  points.push(t.xy);
+  for(const r of layerFit.readings){
+   if(r.net!==row.path[k].net)continue;
+   const v=row===group.before?r.before_at:r.at;
+   if(v[0]===t.xy[0]&&v[1]===t.xy[1])points.push(row===group.before?r.before:r.after);
+  }
+ }
+ const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
+ const l=Math.min(...xs),r=Math.max(...xs),b=Math.min(...ys),t=Math.max(...ys);
+ x=(l+r)/2;y=(b+t)/2;
+ zoom=Math.min(canvas.clientWidth/(r-l+105),canvas.clientHeight/(t-b+105));
+ el("jumpReturn").value="";el("showReturns").checked=true;el("holes").checked=true;
+ draw();
+}
+function select(){
+ el("transitionNav").hidden=true;
+ if(corner)el("turnInfo").hidden=menu.value!=="p"+corner.pair;
+ const id=menu.value.slice(1),rows=menu.value.startsWith("p")?board.pairs[id]:null;
+ active=new Set(rows?[rows[0][1].net,rows[0][2].net]:id?[id]:[]);
+ let text=[];
+ if(selectedEnvelope()){
+  const e=selectedEnvelope();
+  active=new Set([e.track,e.via]);
+  text.push(e.layer+" · "+e.track+" 到 "+e.via+" 过孔");
+  text.push("八边形间距 "+fmt(e.measured,3)+" mil　目标 "+fmt(e.limit,2)+" mil");
+  const delta=e.measured-e.limit;
+  text.push((delta<0?"还差 ":"余量 ")+fmt(Math.abs(delta),3)+" mil");
+  if(e.local){
+   if(e.region)text.push("冲突组 "+e.region+" / "+localFit.regions.length+"　涉及 "+localFit.regions[e.region-1].length+" 处线孔冲突");
+   text.push("同一位置　"+fmt(e.before,3)+" → "+fmt(e.after,3)+" mil");
+   text.push("修复后全板最小值 "+fmt(views.after.envelope.measured,3)+" mil");
+  }
+  const choice=board.reference_search,g=choice?.conflict;
+  if(choice&&!e.local)text.push(choice.mode==="verified"?"首次布线已满足八边形要求":choice.mode==="local"?"已局部修复线孔间距":choice.mode==="compared"?"比较两份完整走线后自动选取":choice.mode==="recovered"?"第三轮恢复后已满足原间距目标":"已按八边形要求重新布线");
+  if(choice?.mode==="recovered")text.push("前两轮受阻　"+choice.blockers.join("、"));
+  if(g&&!e.local)text.push("首次不足　"+g.track+" 到 "+g.via+"　"+fmt(g.gap_mil,3)+" mil");
+  text.push("青色线为走线中心，"+(delta<0?"红色":"黄色")+"虚线为中心须避开的边界。");
+ }else if(reuse&&menu.value.startsWith("reuse-")){
+  const name=menu.value.slice(6),item=reuse.paths.find(v=>v.signal===name);
+  active=new Set([name]);
+  text.push(name+"　2 孔 → 1 孔");
+  text.push("计入换层 "+fmt(item.before_mm,4)+" → "+fmt(item.after_mm,4)+" mm");
+  text.push("红色虚线标出原走线与原孔位");
+  const site=reuse.events.find(v=>v.signal===name).site;
+  for(const r of measures)if(r.after.every((x,i)=>x===site[i]))text.push(r.net+" 回流 "+fmt(r.old_mil,1)+" → "+fmt(r.new_mil,1)+" mil");
+ }else if(selectedPocket()){
+  const e=selectedPocket();
+  active=new Set([e.signal,...e.constraints.map(h=>h.net),...e.final_tracks.map(h=>h.net)]);
+  text.push("青色 · "+e.signal+"　"+e.pin+" → "+e.destination);
+  text.push("孔径 "+e.size[1]+" mil　外径 "+e.size[0]+" mil");
+  text.push("虚线标出寻路时的三条约束线");
+  for(const [i,h] of e.constraints.entries())text.push(["橙","紫","绿"][i]+" · "+h.net+"  "+h.layer+"  "+fmt(h.required+h.slack,5)+" mil");
+  text.push("搜索时最小余量 "+fmt(e.minimum_margin_mil,5)+" mil");
+  if(e.refit){
+   const f=e.refit;
+   text.push("红色虚线 · 回查前的信号和孔位");
+   text.push("过孔 "+f.via_count.join(" → ")+"　铜线缩短 "+fmt(f.saved_mm,3)+" mm");
+   if(f.new_margin_mil!==null)text.push("本信号复查余量 "+fmt(f.new_margin_mil,3)+" mil");
+   for(const p of f.paths)text.push(p.terminals.join(" – ")+"　"+fmt(p.before_mm,3)+" → "+fmt(p.mm,3)+" mm");
+  }else if(!e.retained)text.push("后续重布改变了邻线，孔位保留");
+  if(e.final_tracks.length){
+   const h=e.final_tracks[0];
+   text.push("最终最小余量 "+fmt(h.slack,5)+" mil · "+h.net);
+  }
+ }else if(selectedRepair()){
+  const e=selectedRepair();
+  active=new Set(e.order);
+  text.push("绿色 · "+e.pins.join(" / ")+" 接地出线");
+  text.push("红色虚线 · 原走线　青色 · 重布后");
+  for(const [n,[a,b]] of Object.entries(e.paths_mm))text.push(n+"　"+fmt(a,3)+" → "+fmt(b,3)+" mm");
+  text.push("仅重布 "+e.order.length+" 网　未增加信号过孔");
+  text.push("接地试布 "+e.preview_checks+" 次检查");
+  text.push("含重布共 "+e.checks+" 次检查");
+ }else if(selectedCut()){
+  const e=selectedCut();
+  active=new Set([e.failed,...e.released]);
+  text.push("青色 · "+e.failed+"　橙色 · "+e.released.join(" / "));
+  text.push("红色虚线 · 被拆除的原走线");
+  text.push("搜索碰到 "+e.candidates.length+" 网，实际重布 "+e.released.length+" 网");
+  text.push("其中 "+e.unchanged.length+" 网保留至最终输出");
+  text.push("冲突层　"+[...new Set(e.witnesses.map(s=>s.layer==="*"?"过孔":s.layer))].join(" / "));
+  if(!e.same_path)text.push("试布后路径另有调整");
+  for(const n of e.released){
+   const old=e.old_lines.filter(s=>s.net===n).reduce((v,s)=>v+Math.hypot(s.x2-s.x1,s.y2-s.y1),0);
+   const now=board.wires.filter(s=>s[0]===n).reduce((v,[,,a,b,c,d])=>v+Math.hypot(c-a,d-b),0);
+   text.push(n+" 平面铜长 "+fmt(old*.0254,2)+" → "+fmt(now*.0254,2)+" mm");
+  }
+ }else if(selectedExchange()){
+  const e=selectedExchange();
+  active=new Set([e.signal,...e.uncovered.map(s=>s.net),...e.released.flatMap(r=>board.pairs[r.owner][0].slice(1,3).map(p=>p.net))]);
+  text.push("青色 · "+e.signal+"　橙色 · "+[...new Set(e.released.map(v=>v.owner))].join(" / "));
+  text.push("红色虚线圈 · 原地孔 "+e.released.length+" 个");
+  if(e.sites.length)text.push("绿色实线圈 · 最终回流地孔 "+e.sites.length+" 个");
+  else if(e.installed.length)text.push("本次补孔已在后续重布中让位");
+  text.push(e.uncovered.length?"重新覆盖 "+e.uncovered.length+" 个换层点":"邻近地孔已覆盖换层点");
+  for(const c of e.cuts)text.push(c.failed+" 重试时拆除 "+c.released.length+" 网，保留 "+c.retained.length+" 网");
+ }else if(selectedFeed()){
+  const f=selectedFeed(),p=f.after[0];
+  active=new Set([p.plane,...f.after.map(r=>r.net)]);
+  if(f.shove)active.add(f.shove.net);
+  text.push(f.pad+"　"+p.plane+"　单位 mil");
+  text.push("引线 "+fmt(f.before[0].lead_mil,2)+" → "+fmt(p.lead_mil,2));
+  for(const [i,r] of f.after.entries())text.push(r.net+" 接入 "+fmt(f.before[i].radius_mil,2)+" → "+fmt(r.radius_mil,2));
+  if(f.shove)text.push(f.shove.net+" 等长平移 "+Math.max(...f.shove.delta_mil.map(Math.abs))+" mil");
+  text.push("绿圈为当前孔，红色虚线为原位置");
+ }else if(menu.value==="ports"){
+  const p=board.bus.port;
+  active=new Set([...p.branch.nets,...p.through.nets]);
+  for(const [leg,color] of [[p.branch,"青色"],[p.through,"橙色"]]){
+   text.push(color+" · "+leg.nets.join(" / "));
+   text.push("双线合计 "+fmt(leg.lengths_mm[0]+leg.lengths_mm[1],2)+" mm");
+   text.push("中段未耦合 "+fmt(leg.uncoupled_mm,2)+" mm");
+   if(leg===p.branch)text.push("连接器支路补长 "+fmt(p.tuning_mm,2)+" mm\n");
+  }
+  text.push("\n两组合计 "+fmt(p.wire_mm,2)+" mm");
+  text.push("六组端点最大接触点差 "+fmt(p.contact_max_mm,5)+" mm");
+ }else if(menu.value.startsWith("b")){
+  const r=board.bus.rows[id];
+  active=new Set(r.legs.map(v=>v.net));
+  text.push("平面铜长 · mm");
+  for(const v of r.legs)text.push(v.net+"　"+fmt(v.mm,5)+"　"+v.vias+" 孔");
+  text.push("中段未耦合 "+fmt(r.uncoupled,3)+" mm");
+  if(r.matched){
+   const a=r.matched;
+   text.push(a.layer+"　"+a.chain.join(" → "));
+   for(let i=0;i<a.skews_mm.length;i++)text.push("至 "+a.chain[i+1]+"　差 "+fmt(a.skews_mm[i],6)+" mm");
+  }else{
+   text.push("分层长度差指标 "+fmt(r.layer_difference,2)+" mm");
+   text.push("未配对过孔 "+r.unpaired+" 个　回流缺口 "+r.missing+" 处");
+   if(r.contacts){
+    for(const [ref,a] of Object.entries(r.contacts)){
+     text.push("至 "+ref+"　接触点差 "+fmt(a.skew_mm,4)+" mm");
+     text.push(a.legs.map((v,i)=>{
+      const path=r.tree?.[i?"n":"p"]?.endpoints[v.pad];
+      const changes=path?"换层 "+(path.layers.length-1)+" 次":v.vias+" 个孔节点";
+      return fmt(v.mm,3)+" mm · "+changes;
+     }).join("\n"));
+    }
+    if(r.tree){
+     text.push("中心线差 · 不含孔壁");
+     text.push("保护器件 "+fmt(Math.abs(r.tree.clamp_delta_mm),6)+" mm");
+     text.push("连接器 "+fmt(Math.abs(r.tree.connector_delta_mm),6)+" mm");
+     text.push("开关 "+fmt(Math.abs(r.tree.switch_delta_mm),6)+" mm");
+     text.push("两腿至连接器 "+r.tree.connector_layers.join(" → "));
+     text.push("两腿至开关 "+r.tree.switch_layers.join(" → "));
+     if(r.feeds?.length){
+      const paths=r.feeds.flatMap(a=>a.feeds);
+      text.push("回流接入 · "+paths.length+" 条，最远 "+fmt(Math.max(...paths.map(f=>f.radius_mil)),2)+" mil");
+      text.push("绿色虚线表示信号孔至参考孔的距离");
+     }
+    }
+   }
+   for(const [part,mm]of Object.entries(r.placed||{}))text.push(part+(mm===0?" 原地旋转":" 移动 "+fmt(mm,2)+" mm"));
+  }
+ }else if(menu.value==="clock"){
+  const clock=board.link.clock;
+  active=new Set(Object.keys(clock.lengths));
+  text.push("顶层 · 0 过孔　主控 → 晶振 → 电容");
+  for(const [key,r] of Object.entries(clock.lengths)){
+   text.push(key+"　"+fmt(r.host_mm,3)+" + "+fmt(r.load_mm,3)+" mm");
+  }
+  const shift=clock.passive;
+  if(shift){
+   text.push(shift.ref+" 至 "+shift.target+" 的焊盘直线距离");
+   text.push(fmt(shift.before_mm,3)+" → "+fmt(shift.after_mm,3)+" mm");
+  }
+ }else if(menu.value==="full"){
+  active=new Set(board.link.nets);
+  text.push("顶层 · 0 过孔　限值 "+fmt(board.link.limit,3)+" mm","蓝色 D+　橙色 D−");
+  for(const {p,n,skew_mm} of board.link.paths){
+   text.push(p.terminal+" / "+n.terminal+"　差 "+fmt(skew_mm,5));
+   text.push("D+ "+fmt(p.total_mm,5)+"　D− "+fmt(n.total_mm,5));
+  }
+  const moved=board.link.moved.filter(k=>!board.link.clock?.plans[k]);
+  if(moved.length)text.push("布局调整　"+moved.join("、"));
+ }else if(rows){
+  for(const [kind,p,n,skew,limit] of rows){
+   if(kind)text.push(kind==="surface"?"表贴端":"通孔端");
+   for(const leg of [p,n])text.push(leg.net+"　"+fmt(leg.mm,5)+"　"+leg.vias+" 孔");
+   text.push("差值 "+fmt(skew,6)+"　限值 "+fmt(limit,3));
+  }
+  if(repairView?.changes[id]){
+   const info=repairView.changes[id];
+   const d=info.delta_mm[0];
+   text.push("每根"+(d>0?"增长 ":"缩短 ")+fmt(Math.abs(d),4)+" mm");
+   text.push("平行段 "+info.projected_mm.map(l=>fmt(l,4)).join(" → ")+" mm");
+   if(id===repairView.pair){
+    text.push("青色 "+id+" · 橙色 "+views.changed[1]+" · 紫色 "+views.changed[2]);
+    for(const name of views.changed.slice(1)){
+     const change=repairView.changes[name].delta_mm[0];
+     text.push(name+" 每根"+(change>0?"增长 ":"缩短 ")+fmt(Math.abs(change),4)+" mm");
+    }
+   }
+  }
+  if(bypass&&id===bypass.pair){
+   text.push(bypass.owner+" 到 "+bypass.power+"　"+bypass.feed.map(d=>fmt(d,3)).join(" → ")+" mm");
+   text.push("接地线　"+bypass.lead.map(d=>fmt(d,3)).join(" → ")+" mm");
+   text.push("青色为供电，绿色为接地，红色虚线标记先前孔位");
+  }
+  const spans=board.layer_lengths?.[id];
+  if(spans&&Object.keys(spans.by_layer_mm).length>1){
+   text.push("各层平面铜长 · P / N，mm");
+   for(const [layer,[p,n]] of Object.entries(spans.by_layer_mm)){
+    const name=layer==="Top"?"顶层":layer==="Bottom"?"底层":layer;
+    text.push(name+"　"+fmt(p,4)+" / "+fmt(n,4));
+   }
+   text.push("分层长度差 "+fmt(spans.mismatch_mm,4)+" mm");
+   const change=layerFit?.lengths.find(r=>r.pair===id);
+   if(change){
+    if(immediate&&!prefixFit)text.push("分层差 "+[views.before,views.after].map(v=>fmt(v.layer_lengths[id].mismatch_mm,4)).join(" → ")+" mm");
+    if(!transition)text.push(change.saved_mm[0]>.00005?"每根缩短 "+fmt(change.saved_mm[0],4)+" mm":"每根总长保持不变");
+    const group=layerFit.groups.find(g=>g.pair===id);
+    if(guard&&group){
+     text.push("本轮最远回流 "+fmt(group.before_mil,3)+" → "+fmt(group.after_mil,3)+" mil");
+     const gap=group.after_mil-group.strict_mil;
+     text.push("严格版 "+fmt(group.strict_mil,3)+" mil"+(gap>1e-6?" · 仍多 "+fmt(gap,3)+" mil":" · 已追平或更短"));
+    }
+    if(group?.new_profile){
+     text.push("换层点最大累计差 "+fmt(group.old_profile.peak_mm,4)+" → "+fmt(group.new_profile.peak_mm,4)+" mm");
+     const nav=el("transitionNav");
+     nav.hidden=false;
+     nav.textContent="从同一端量到换层点 · 点击定位";
+     group.new_profile.steps.forEach((p,i)=>{
+      const button=document.createElement("button");
+      button.textContent="第 "+(i+1)+" 处累计差　"+fmt(group.old_profile.steps[i].forward_mm,4)+" → "+fmt(p.forward_mm,4)+" mm";
+      button.onclick=()=>zoomTransition(group,i);
+      nav.append(button);
+     });
+    }
+    if(change.parallel?.count)text.push(change.parallel.count+" 组平行段 · 最大节距变化 "+fmt(change.parallel.max_pitch_change_mil,4)+" mil");
+    if(group?.stitches?.length)text.push("联动地孔 "+group.stitches.length+" 个");
+    for(const entry of returnEdits)if(id===entry.pair){
+     const v=layerFit.vias.find(r=>r.index===entry.index);
+     const delta=Math.hypot(v.after[1]-v.before[1],v.after[2]-v.before[2]);
+     text.push("回流地孔移动 "+fmt(delta,3)+" mil，原有孔径和钻孔数保持不变");
+    }
+    if(board===views.after)text.push("红色虚线 · 原走线与孔位");
+   }
+  }
+  const branch=board.branches?.[id];
+  if(branch?.planar_limit_mm!=null){
+   text.push("平面总长差 "+fmt(branch.planar_total_skew_mm,6)+"　限值 "+fmt(branch.planar_limit_mm,3));
+   if(branch.layer_mismatch_mm!=null)text.push("分层长度差 "+fmt(branch.layer_mismatch_mm,3)+" mm");
+   if(branch.unpaired_vias!=null)text.push("未配对过孔 "+branch.unpaired_vias+" 个　中段未耦合 "+fmt(branch.uncoupled_mid_mm,3)+" mm");
+  }
+  const returns=board.returns.filter(r=>active.has(r.net));
+  const gap=board.clearance;
+  if(gap&&active.has(gap.track)){
+   text.push("最小异网线孔边距 "+fmt(gap.measured,3)+" mil");
+   text.push(gap.track+" 到 "+gap.via+" 过孔　下限 "+fmt(gap.limit,2)+" mil");
+  }
+  if(returns.length)text.push("回流检查 "+returns.length+" 处　缺失 "+returns.filter(r=>r.missing).length);
+  const d=returns.filter(r=>r.need==="via"&&r.nearest_mil!=null).map(r=>r.nearest_mil);
+  if(d.length)text.push("最远回流距离 "+fmt(Math.max(...d),1)+" mil");
+  if(!plan)for(const m of board.adjustments)if(m.pair===id)text.push("调整地孔后两处距离 "+m.new_mil.join(" / ")+" mil");
+  for(const ch of board.channels)if(ch.positive_nets.some(n=>active.has(n)))text.push(ch.name+" 串联全通道差 "+fmt(ch.skew_mm,6));
+ }else if(id){
+  const wires=board.wires.filter(w=>w[0]===id),holes=board.holes.filter(h=>h[0]===id);
+  text.push(wires.length+" 段 · "+holes.length+" 孔");
+  if(board.bus?.clocks.includes(id))for(const r of board.returns.filter(r=>r.net===id)){
+   text.push("回流电容 "+(r.cap||"缺失")+"　"+(r.nearest_mil==null?"—":fmt(r.nearest_mil,1)+" mil"));
+   const a=board.bus.access[id],s=board.bus.shifts[id];
+   if(a){
+    text.push("距两端接入孔 / 焊盘引线 · mil");
+    for(const f of a.feeds)text.push(f.plane+"　"+fmt(f.radius_mil,1)+" / "+fmt(f.lead_mil,1));
+    const over=r.missing||a.feeds.some(f=>Math.max(f.radius_mil,f.lead_mil)>a.limit_mil);
+    text.push("几何限值 "+a.limit_mil+" mil · "+(over?"超限":"通过"));
+    if(s)text.push(s.ref+" 移动 "+fmt(s.move_mm,2)+" mm　靠近 "+s.target);
+   }
+  }
+  text.push("线宽 "+[...new Set(wires.map(w=>w[6]))].sort((a,b)=>a-b).join(" / ")+" mil");
+  if(board.ground[id]){const g=board.ground[id];text.push(g.surface_pads+" 表贴焊盘 · "+g.through_pads+" 通孔焊盘")}
+ }else text.push("按信号层着色，金色圆环表示过孔。");
+ el("details").textContent=text.join("\n");
+ draw();
+}
+function fit(focus=false,moved=false){
+ const xs=[],ys=[];
+ if(moved)for(const {ref,box:[l,b,r,t],dx,dy} of board.moves){
+  const a=selectedAlignment();
+  if(a&&!a.refs.includes(ref))continue;
+  if(board.backoff?.refs.includes(ref)){
+   for(const {offset:[du,dv]} of board.backoff.steps){xs.push(l+du,r+du);ys.push(b+dv,t+dv)}
+  }
+  xs.push(l,r,l-dx,r-dx);ys.push(b,t,b-dy,t-dy);
+ }
+ const ports=menu.value==="ports";
+ const exchange=selectedExchange();
+ if(focus&&exchange)for(const [a,b] of [...exchange.sites,...exchange.released.map(r=>r.at),...exchange.uncovered.map(r=>r.at)]){xs.push(a);ys.push(b)}
+ if(focus&&selectedCut())for(const s of selectedCut().old_lines){xs.push(s.x1,s.x2);ys.push(s.y1,s.y2)}
+ if(focus&&active.size)for(const src of (board.bus||views.choice?[views.before,views.after]:[board]))for(const [n,k,a,b,c,d] of src.wires)if(active.has(n)&&(!ports||k==="Bottom")&&(!exchange||n===exchange.signal)){xs.push(a,c);ys.push(b,d)}
+ if(focus&&selectedPocket()){
+  const [a,b]=selectedPocket().site;
+  xs.splice(0,xs.length,a-63,a+63);ys.splice(0,ys.length,b-63,b+63);
+  if(selectedPocket().refit)for(const s of selectedPocket().refit.old_lines){
+   xs.push(s.x1,s.x2);ys.push(s.y1,s.y2);
+  }
+ }
+ if(focus&&selectedRepair()){
+  xs.length=ys.length=0;
+  for(const s of selectedRepair().lines){xs.push(s.x1-72,s.x2+72,s.x1+72,s.x2-72);ys.push(s.y1-66,s.y2+66,s.y1+66,s.y2-66)}
+ }
+ if(focus&&board.bus)for(const src of [views.before,views.after])for(const f of src.bus.access[menu.value.slice(1)]?.feeds||[]){
+  xs.push(f.point_mil[0]);ys.push(f.point_mil[1]);
+ }
+ if(focus&&active.size&&board.link&&!ports)for(const [n,k,key,points,r] of board.pads)if(active.has(n)){
+  for(const [u,v] of points){xs.push(u-r,u+r);ys.push(v-r,v+r)}
+ }
+ if(focus&&selectedFeed()){
+  xs.length=ys.length=0;
+  for(const r of [...selectedFeed().before,...selectedFeed().after]){
+   for(const [u,v] of [r.at,r.point_mil]){
+    xs.push(u-44,u+44);ys.push(v-42,v+42);
+   }
+  }
+ }
+ if(focus&&selectedEnvelope()){
+  const {at:[u,v],radius}=selectedEnvelope(),span=Math.max(55,radius*1.8);
+  xs.splice(0,xs.length,u-span,u+span);ys.splice(0,ys.length,v-span,v+span);
+ }
+ const [l,r,t,b]=xs.length?[Math.min(...xs),Math.max(...xs),Math.min(...ys),Math.max(...ys)]:[x0,x1,y0,y1];
+ x=(l+r)/2;y=(t+b)/2;
+ base=Math.min(canvas.clientWidth/sizes[0],canvas.clientHeight/sizes[1])*.91;
+ zoom=Math.min(canvas.clientWidth/Math.max(80,r-l),canvas.clientHeight/Math.max(80,b-t))*(xs.length ? .79 : .91);
+ draw();
+}
+const groupColors=repairView?new Map(views.changed.flatMap((key,i)=>board.pairs[key][0].slice(1,3).map(leg=>[leg.net,["#64d9ff","#ff9d6b","#c499ff"][i]]))):null;
+function draw(){
+ const cut=selectedCut(),exchange=selectedExchange(),pocket=selectedPocket(),repair=selectedRepair();
+ const scale=window.devicePixelRatio||1;
+ canvas.width=Math.round(canvas.clientWidth*scale);canvas.height=Math.round(canvas.clientHeight*scale);
+ ctx.translate(canvas.width/2,canvas.height/2);ctx.scale(zoom*scale,-zoom*scale);ctx.translate(-x,-y);
+ ctx.fillStyle="#08141a";ctx.strokeStyle="#4e8190";ctx.lineWidth=1.4/zoom;
+ ctx.fillRect(x0,y0,...sizes);ctx.strokeRect(x0,y0,...sizes);ctx.lineCap="round";ctx.lineJoin="round";
+ function disk(a,b,r,fill){ctx.fillStyle=fill;ctx.beginPath();ctx.arc(a,b,r,0,2*Math.PI);ctx.fill()}
+ if(board.antipads&&el("showVoids").checked){
+  const pin=board.antipads.sites[el("voidSite").value]?.via;
+  for(const [i,[net,a,b,d]]of board.holes.entries()){
+   if(net===board.antipads.ground_net)continue;
+   const r=d/2+board.antipads.gap;
+   disk(a,b,r,i===pin?"#fa88414b":"#fa884129");
+   ctx.lineWidth=(i===pin?2:1)/zoom;ctx.strokeStyle=i===pin?"#ffbb71":"#d68050";ctx.stroke();
+  }
+ }
+ const trio=repairView&&menu.value==="p"+repairView.pair;
+ const highlight=trio?groupColors:active;
+ for(const pass of active.size?(el("context").checked?[0,1]:[1]):[0]){
+  const test=n=>Number(highlight.has(n))===pass;
+  ctx.globalAlpha=pass ? 1 : active.size ? (exchange||cut ? .11 : .19) : .84;
+  for(const layer of [...layers].reverse()){
+   if(!visible.has(layer))continue;
+   ctx.strokeStyle=colors[layer];
+   for(const [net,k,a,b,c,d,w]of board.wires){
+    if(layer!==k||!test(net))continue;
+    if(pass&&trio)ctx.strokeStyle=highlight.get(net);
+    if(pass&&menu.value==="full")ctx.strokeStyle=board.link.positive.includes(net)?"#64d9ff":"#ff9d6b";
+    if(pass&&menu.value==="clock")ctx.strokeStyle=net===active.values().next().value?"#64d9ff":"#ff9d6b";
+    if(pass&&menu.value.startsWith("b"))ctx.strokeStyle=net===active.values().next().value?"#64d9ff":"#ff9d6b";
+    if(pass&&selectedFeed()){
+     const f=selectedFeed();
+     ctx.strokeStyle=net===f.shove?.net?"#ff9d6b":net===f.after[0].plane?"#51c69c":"#64d9ff";
+    }
+    if(pass&&menu.value==="ports")ctx.strokeStyle=board.bus.port.branch.nets.includes(net)?"#64d9ff":"#ff9d6b";
+    if(pass&&exchange)ctx.strokeStyle=net===exchange.signal?"#64d9ff":"#ff9d6b";
+    if(pass&&repair)ctx.strokeStyle="#64d9ff";
+    if(pass&&pocket)ctx.strokeStyle=net===pocket.signal?"#64d9ff":supportColors[pocket.constraints.findIndex(h=>h.net===net)]||"#d4dbe3";
+    if(pass&&cut)ctx.strokeStyle=net===cut.failed?"#64d9ff":"#ff9d6b";
+    ctx.lineWidth=w;ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(c,d);ctx.stroke()
+   }
+  }
+  if(el("pads").checked)for(const [net,k,key,points,r]of board.pads){
+   if(!test(net)||!(visible.has(k)||k==="*"))continue;
+   const color=pass?"#f2fbfd":"#9bb1b6";
+   if(points.length===1)disk(points[0][0],points[0][1],r,color);
+   else{
+    ctx.beginPath();for(const p of points)ctx.lineTo(...p);
+    if(points.length>2){ctx.closePath();ctx.fillStyle=color;ctx.fill()}
+    if(r>0){ctx.strokeStyle=color;ctx.lineWidth=2*r;ctx.stroke()}
+   }
+  }
+  if(el("holes").checked)for(const [net,a,b,d,h]of board.holes)if(test(net)){disk(a,b,d/2,"#ffd889");disk(a,b,h/2,"#07131b")}
+ }
+ if(reuse&&menu.value.startsWith("reuse-")&&board===views.after){
+  const name=menu.value.slice(6);
+  ctx.save();ctx.globalAlpha=1;ctx.strokeStyle="#ff6a83";ctx.lineWidth=1.9/zoom;ctx.setLineDash([6/zoom,5/zoom]);
+  for(const [,[n,k,a,b,c,d]] of reuse.old.lines)if(n===name&&visible.has(reuse.layerNames[k])){
+   ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(c,d);ctx.stroke();
+  }
+  if(el("holes").checked)for(const [,[n,a,b,d]] of reuse.old.vias)if(n===name){
+   ctx.beginPath();ctx.arc(a,b,d/2+2,0,Math.PI*2);ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if(pocket){
+  const [a,b]=pocket.site;
+  ctx.save();ctx.globalAlpha=1;ctx.lineWidth=2/zoom;
+  ctx.setLineDash([7/zoom,5/zoom]);
+  for(const [i,h] of pocket.constraints.entries())if(visible.has(h.layer)){
+   ctx.strokeStyle=supportColors[i];ctx.beginPath();ctx.moveTo(...h.points[0]);ctx.lineTo(...h.points[1]);ctx.stroke();
+  }
+  if(el("holes").checked){
+   if(pocket.refit){
+    ctx.strokeStyle="#ff5875";
+    for(const v of pocket.refit.old_vias){
+     ctx.beginPath();ctx.arc(v.x,v.y,v.d/2,0,Math.PI*2);ctx.stroke();
+    }
+   }else{
+    ctx.setLineDash([]);ctx.strokeStyle="#ffdf8a";
+    ctx.beginPath();ctx.arc(a,b,pocket.size[0]/2+1,0,Math.PI*2);ctx.stroke();
+   }
+  }
+  if(pocket.refit){
+   ctx.strokeStyle="#ff5875";
+   for(const s of pocket.refit.old_lines)if(visible.has(s.layer)){
+    ctx.beginPath();ctx.moveTo(s.x1,s.y1);ctx.lineTo(s.x2,s.y2);ctx.stroke();
+   }
+  }
+  ctx.restore();
+ }
+ if(selectedEnvelope()&&visible.has(selectedEnvelope().layer)){
+  const {at:[u,v],radius,points,paths,measured,limit}=selectedEnvelope();
+  ctx.save();ctx.globalAlpha=1;ctx.lineWidth=2/zoom;ctx.strokeStyle="#63ffef";
+  for(const path of paths||[points]){
+   ctx.beginPath();ctx.moveTo(...path[0]);ctx.lineTo(...path[1]);ctx.stroke();
+  }
+  if(el("holes").checked){
+   const r=radius/Math.cos(Math.PI/8);
+   ctx.strokeStyle=measured<limit?"#ff6483":"#ffda72";ctx.setLineDash([6/zoom,4/zoom]);ctx.beginPath();
+   for(let i=0;i<8;i++){
+    const theta=(2*i+1)*Math.PI/8;
+    ctx.lineTo(u+r*Math.cos(theta),v+r*Math.sin(theta));
+   }
+   ctx.closePath();ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if(repair){
+  ctx.save();ctx.globalAlpha=1;ctx.strokeStyle="#ff5875";ctx.lineWidth=2.4/zoom;
+  ctx.setLineDash([7/zoom,4/zoom]);
+  for(const s of repair.removed)if(visible.has(s.layer)){
+   ctx.beginPath();ctx.moveTo(s.x1,s.y1);ctx.lineTo(s.x2,s.y2);ctx.stroke();
+  }
+  ctx.setLineDash([]);ctx.strokeStyle="#72efb6";
+  for(const s of repair.lines)if(visible.has(s.layer)){
+   ctx.lineWidth=s.w;ctx.beginPath();ctx.moveTo(s.x1,s.y1);ctx.lineTo(s.x2,s.y2);ctx.stroke();
+  }
+  if(el("holes").checked)for(const v of repair.vias){
+   disk(v.x,v.y,v.d/2,"#72efb6");disk(v.x,v.y,v.drill/2,"#08141a");
+  }
+  ctx.restore();
+ }
+ if(cut){
+  ctx.save();ctx.globalAlpha=1;ctx.strokeStyle="#ff5875";ctx.lineWidth=2/zoom;
+  ctx.setLineDash([6/zoom,5/zoom]);
+  for(const s of cut.old_lines)if(visible.has(s.layer)){
+   ctx.beginPath();ctx.moveTo(s.x1,s.y1);ctx.lineTo(s.x2,s.y2);ctx.stroke();
+  }
+  if(el("holes").checked)for(const v of cut.old_vias){
+   ctx.beginPath();ctx.arc(v.x,v.y,v.d/2+3,0,Math.PI*2);ctx.stroke();
+  }
+  ctx.setLineDash([]);ctx.strokeStyle="#fff39a";
+  for(const w of cut.witnesses)if(w.layer==="*"||visible.has(w.layer)){
+   const [a,b=a]=w.path,[p,q=p]=w.obstacle;
+   const dx=b[0]-a[0],dy=b[1]-a[1],u=q[0]-p[0],v=q[1]-p[1],den=dx*v-dy*u;
+   const t=den?((p[0]-a[0])*v-(p[1]-a[1])*u)/den:((p[0]-a[0])*dx+(p[1]-a[1])*dy)/(dx*dx+dy*dy||1);
+   const f=Math.max(0,Math.min(1,t));
+   ctx.beginPath();ctx.arc(a[0]+dx*f,a[1]+dy*f,10/zoom,0,Math.PI*2);ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if(exchange&&el("holes").checked){
+  ctx.save();ctx.globalAlpha=1;
+  for(const [a,b] of exchange.sites){
+   const v=board.holes.find(h=>h[1]===a&&h[2]===b);
+   if(!v)continue;
+   disk(a,b,v[3]/2,"#72efb6");disk(a,b,v[4]/2,"#08141a");
+   ctx.strokeStyle="#72efb6";ctx.lineWidth=2/zoom;ctx.beginPath();ctx.arc(a,b,v[3]/2+4,0,Math.PI*2);ctx.stroke();
+  }
+  ctx.strokeStyle="#ff5875";ctx.lineWidth=2.5/zoom;ctx.setLineDash([6/zoom,4/zoom]);
+  for(const r of exchange.released){
+   ctx.beginPath();ctx.arc(...r.at,12,0,Math.PI*2);ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if(selectedFeed()&&el("holes").checked){
+  const f=selectedFeed(),now=board===views.after;
+  const contacts=now?f.after:f.before;
+  ctx.save();ctx.globalAlpha=1;ctx.lineWidth=2.2/zoom;
+  if(now){
+   ctx.strokeStyle="#ff617a";ctx.setLineDash([6/zoom,4/zoom]);
+   ctx.beginPath();ctx.arc(...f.before[0].point_mil,13,0,Math.PI*2);ctx.stroke();
+   if(f.shove&&visible.has(f.shove.layer))for(const [a,b] of f.shove.before){
+    ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke();
+   }
+  }
+  ctx.setLineDash([]);ctx.strokeStyle="#73ffbe";
+  ctx.beginPath();ctx.arc(...contacts[0].point_mil,15,0,Math.PI*2);ctx.stroke();
+  ctx.setLineDash([5/zoom,4/zoom]);ctx.lineWidth=1.5/zoom;
+  for(const r of contacts){
+   ctx.beginPath();ctx.moveTo(...r.at);ctx.lineTo(...r.point_mil);ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if(board.bus&&el("holes").checked){
+  const id=menu.value.slice(1),clock=board.bus.access[id];
+  for(const a of (clock?[clock]:board.bus.rows[id]?.feeds||[]))for(const f of a.feeds){
+   ctx.globalAlpha=1;ctx.strokeStyle=Math.max(f.radius_mil,f.lead_mil)>a.limit_mil?"#ff965e":"#71ffac";ctx.lineWidth=2/zoom;
+   ctx.beginPath();ctx.arc(...f.point_mil,16,0,Math.PI*2);ctx.stroke();
+   ctx.setLineDash([4/zoom,5/zoom]);ctx.lineWidth=1.1/zoom;ctx.beginPath();ctx.moveTo(...a.at);ctx.lineTo(...f.point_mil);ctx.stroke();ctx.setLineDash([]);
+  }
+ }
+ const placed=board.bus?.rows[menu.value.slice(1)]?.placed;
+ if(placed&&el("pads").checked)for(const [net,k,key,points,r] of board.pads){
+  if(!visible.has(k)||!Object.hasOwn(placed,key.split(".")[0]))continue;
+  const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
+  ctx.globalAlpha=1;ctx.strokeStyle="#71ffac";ctx.lineWidth=2/zoom;
+  ctx.strokeRect(Math.min(...xs)-r-3,Math.min(...ys)-r-3,Math.max(...xs)-Math.min(...xs)+2*r+6,Math.max(...ys)-Math.min(...ys)+2*r+6);
+ }
+ if(joint&&menu.value==="p"+joint.target){
+  ctx.save();ctx.globalAlpha=1;ctx.strokeStyle="#74e6ff";
+  for(const edit of joint.edits){
+   const [,layer,a,b,c,d,w]=board.wires[edit.index];
+   if(!visible.has(layer))continue;
+   ctx.lineWidth=w;ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(c,d);ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if(trio&&el("holes").checked){
+  ctx.save();ctx.globalAlpha=1;
+  if(board===views.after){
+   const [,a,b,d,h]=board.holes.at(-1);
+   disk(a,b,d/2,"#7ef6be");disk(a,b,h/2,"#07131b");
+  }
+  for(const m of repairView.moves){
+   const [,a,b,d,h]=board.holes[m.index];
+   disk(a,b,d/2,"#7ef6be");disk(a,b,h/2,"#07131b");
+   if(board===views.after&&el("showReturns").checked){
+    ctx.strokeStyle="#ff7792";ctx.lineWidth=1.5/zoom;ctx.setLineDash([4/zoom,3/zoom]);
+    ctx.beginPath();ctx.arc(...m.before,d/2,0,Math.PI*2);ctx.stroke();
+   }
+  }
+  ctx.restore();
+ }
+ if(bypass&&menu.value==="p"+bypass.pair){
+  ctx.save();ctx.globalAlpha=.93;
+  const after=board===views.after;
+  if(after&&el("holes").checked){
+   ctx.strokeStyle="#ff6884";ctx.lineWidth=1.5/zoom;ctx.setLineDash([5/zoom,4/zoom]);
+   for(const k of bypass.vias){
+    const [,a,b,d]=views.before.holes[k];
+    ctx.beginPath();ctx.arc(a,b,d/2,0,Math.PI*2);ctx.stroke();
+   }
+   ctx.setLineDash([]);
+  }
+  for(const i of (after?bypass.newLines:bypass.oldLines)){
+   const [n,l,a,b,c,d,w]=board.wires[i];
+   if(!visible.has(l))continue;
+   ctx.strokeStyle=n===bypass.ground?"#57c89a":"#4abcd3";ctx.lineWidth=w;
+   ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(c,d);ctx.stroke();
+  }
+  if(el("pads").checked)for(const [n,l,key,points] of board.pads){
+   if(!visible.has(l)||!key.startsWith(bypass.ref+"."))continue;
+   ctx.fillStyle=n===bypass.ground?"#57c89a":"#4abcd3";
+   ctx.beginPath();for(const p of points)ctx.lineTo(...p);ctx.closePath();ctx.fill();
+  }
+  if(el("holes").checked)for(const k of bypass.vias){
+   const [,a,b,d,h]=board.holes[k];
+   disk(a,b,d/2,"#7ef6be");disk(a,b,h/2,"#07131b");
+  }
+  ctx.restore();
+ }
+ if(plan&&!el("returnPanel").hidden&&el("showReturns").checked&&el("holes").checked)for(const r of measures){
+  if(active.size&&!active.has(r.net))continue;
+  const p=r[returning()];
+  ctx.save();ctx.globalAlpha=1;ctx.strokeStyle=board===views.after?"#7ef6be":"#ffd085";
+  ctx.lineWidth=2/zoom;ctx.beginPath();ctx.arc(...p,12,0,Math.PI*2);ctx.stroke();
+  const at=board===views.before&&r.before_at?r.before_at:r.at;
+  ctx.setLineDash([4/zoom,4/zoom]);ctx.beginPath();ctx.moveTo(...at);ctx.lineTo(...p);ctx.stroke();ctx.restore()
+ }
+ if(layerFit&&board===views.after&&menu.value.startsWith("p")&&el("showReturns").checked){
+  ctx.save();ctx.globalAlpha=.94;ctx.strokeStyle="#ff6884";ctx.lineWidth=1.6/zoom;ctx.setLineDash([5/zoom,4/zoom]);
+  for(const e of layerFit.lines){
+   const [n,,a,b,c,d]=e.before;
+   if(!active.has(n)||!visible.has(board.wires[e.index][1]))continue;
+   ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(c,d);ctx.stroke();
+  }
+  const group=layerFit.groups.find(g=>"p"+g.pair===menu.value);
+  const stitches=new Set(group?.stitches?.map(s=>s.index)||[]);
+  for(const entry of returnEdits)if(menu.value==="p"+entry.pair)stitches.add(entry.index);
+  if(el("holes").checked)for(const {index,before:[n,a,b,d]} of layerFit.vias){
+   if(!active.has(n)&&!stitches.has(index))continue;
+   ctx.beginPath();ctx.arc(a,b,d/2,0,Math.PI*2);ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if(corner&&menu.value==="p"+corner.pair&&el("showReturns").checked){
+  ctx.save();ctx.globalAlpha=.85;ctx.strokeStyle="#65e5ff";ctx.lineWidth=1.5/zoom;ctx.setLineDash([5/zoom,4/zoom]);
+  for(const e of corner.lines){
+   if(!visible.has(board.wires[e.index][1]))continue;
+   const other=board===views.after?views.before:views.after;
+   const [,,a,b,c,d]=other?.wires[e.index]||e.before;
+   ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(c,d);ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if((slides||corner)&&el("holes").checked&&el("showReturns").checked)for(const move of [...(slides?.vias||[]),...(corner?.vias||[])]){
+  if(active.size&&!active.has(move.after[0]))continue;
+  const other=board===views.after?views.before:views.after;
+  const [,a,b,d]=other?.holes[move.index]||move.before;
+  ctx.save();ctx.globalAlpha=1;ctx.strokeStyle="#74e6ff";ctx.lineWidth=1.5/zoom;
+  ctx.setLineDash([3/zoom,3/zoom]);ctx.beginPath();ctx.arc(a,b,d/2,0,Math.PI*2);ctx.stroke();ctx.restore();
+ }
+ if(views.before&&!views.choice&&!plan&&el("holes").checked)for(const change of views.after.adjustments){
+  if(menu.value!=="p"+change.pair)continue;
+  const [a,b]=board===views.after?change.after:change.before;
+  ctx.globalAlpha=1;ctx.strokeStyle="#71ffac";ctx.lineWidth=2/zoom;
+  ctx.beginPath();ctx.arc(a,b,16,0,Math.PI*2);ctx.stroke();
+ }
+ if(el("showMoves").checked)for(const {ref,side,box:[l,b,r,t],dx,dy} of board.moves||[]){
+  if(!visible.has(side))continue;
+  ctx.save();ctx.globalAlpha=1;ctx.lineWidth=1.8/zoom;
+  ctx.strokeStyle="#ffcf79";ctx.setLineDash([5/zoom,4/zoom]);
+  ctx.strokeRect(l-dx,b-dy,r-l,t-b);
+  if(!el("backoff").hidden&&el("showTrials").checked&&board.backoff?.refs.includes(ref)){
+   ctx.strokeStyle="#ff6687";ctx.setLineDash([2/zoom,3/zoom]);
+   for(const {offset:[du,dv]} of board.backoff.steps)ctx.strokeRect(l+du,b+dv,r-l,t-b);
+  }
+  ctx.strokeStyle="#79f4ca";ctx.setLineDash([]);ctx.strokeRect(l,b,r-l,t-b);
+  if((r-l)*zoom>40){
+   ctx.translate((l+r)/2,(b+t)/2);ctx.scale(1/zoom,-1/zoom);
+   ctx.font="bold 13px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";
+   ctx.lineWidth=4;ctx.strokeStyle="#08141a";ctx.strokeText(ref,0,0);ctx.fillStyle="#a7ffe9";ctx.fillText(ref,0,0);
+  }
+  ctx.restore();
+ }
+}
+canvas.addEventListener("wheel",e=>{
+ e.preventDefault();const dx=e.offsetX-canvas.clientWidth/2,dy=canvas.clientHeight/2-e.offsetY;
+ const next=Math.max(.5*base,Math.min(32*base,zoom*Math.exp(-e.deltaY*.0015)));
+ x+=dx*(1/zoom-1/next);y+=dy*(1/zoom-1/next);zoom=next;draw()
+},{passive:false});
+canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY,x,y];canvas.setPointerCapture(e.pointerId)};
+canvas.onpointerup=canvas.onpointercancel=()=>{drag=null};
+canvas.onpointermove=e=>{
+ if(drag){x=drag[2]-(e.clientX-drag[0])/zoom;y=drag[3]+(e.clientY-drag[1])/zoom;draw()}
+ const a=x+(e.offsetX-canvas.clientWidth/2)/zoom,b=y-(e.offsetY-canvas.clientHeight/2)/zoom;
+ el("readout").textContent=fmt((a-x0)*.0254,2)+" , "+fmt((b-y0)*.0254,2)+" mm"
+};
+el("fit").onclick=()=>fit();el("focus").onclick=()=>fit(true);
+el("locate").onclick=()=>{
+ const a=selectedAlignment();
+ if(a){menu.value="p"+a.failed;select()}
+ el("showMoves").checked=true;
+ for(const m of board.moves){
+  const i=layers.indexOf(m.side);
+  if(i>=0){visible.add(m.side);el("layers").querySelectorAll("input")[i].checked=true}
+ }
+ fit(false,true);
+};
+el("placementChoice").onchange=()=>{positionInfo();el("locate").click()};
+el("showTrials").onchange=draw;
+if(corner){
+ const button=el("turn");
+ button.hidden=false;
+ button.textContent="定位 "+corner.pair+" 换层转角";
+ const dist=v=>v.map(d=>fmt(d,2)).join(" / ");
+ const shown=corner.via_indices.map(i=>measures.find(r=>r.net===views.after.holes[i][0]&&
+  r.at.every((v,j)=>v===views.after.holes[i][j+1])));
+ el("turnInfo").textContent="该组 "+dist(shown.map(r=>r.old_mil))+" → "+dist(shown.map(r=>r.new_mil))+" mil\n转角调整使两线各缩短 "+fmt(corner.saved_per_leg_mm,5)+" mm\n青色虚线标出另一版走线和孔位";
+ button.onclick=()=>{
+  const points=[];
+  for(const i of [...corner.via_indices,corner.ground_index])for(const v of [views.before,views.after])if(v)points.push(v.holes[i].slice(1,3));
+  for(const r of shown)points.push(r.before,r.after);
+  for(const {before:a,after:b} of corner.lines)for(const k of [2,4]){
+   if(a[k]!==b[k]||a[k+1]!==b[k+1])points.push(a.slice(k,k+2),b.slice(k,k+2));
+  }
+  const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
+  const [l,r,b,t]=[Math.min(...xs),Math.max(...xs),Math.min(...ys),Math.max(...ys)];
+  el("jumpReturn").value="";menu.value="p"+corner.pair;
+  el("showReturns").checked=true;el("holes").checked=true;
+  x=(l+r)/2;y=(b+t)/2;zoom=Math.min(canvas.clientWidth/(r-l+62),canvas.clientHeight/(t-b+62));
+  select();
+ };
+}
+if(slides){
+ const button=el(joint?"steps":"joint");
+ button.hidden=false;
+ let idx=0;
+ button.textContent="逐组定位过孔 · 虚圈标出另一版孔位";
+ button.onclick=()=>{
+  const group=slides.groups[idx++%slides.groups.length];
+  const ids=new Set(group.via_indices);
+  const points=slides.vias.filter(v=>ids.has(v.index)).map(m=>m.after.slice(1,3));
+  el("jumpReturn").value="";menu.value="p"+group.pair;
+  el("showReturns").checked=true;el("holes").checked=true;
+  x=(points[0][0]+points[1][0])/2;y=(points[0][1]+points[1][1])/2;
+  zoom=Math.min(canvas.clientWidth,canvas.clientHeight)/(3.2*Math.max(50,...group.old_mil));
+  select();
+ };
+}
+if(joint){
+ const button=el("joint");
+ button.hidden=false;
+ button.textContent="定位 "+joint.blocker+" 联动线段 · 青色";
+ button.onclick=()=>{
+  const points=[joint.before.slice(1,3),joint.after.slice(1,3),...joint.transitions.map(t=>t[1])];
+  for(const e of joint.edits)for(const a of [e.before,e.after])points.push(a.slice(2,4),a.slice(4,6));
+  const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
+  const [l,r,b,t]=[Math.min(...xs),Math.max(...xs),Math.min(...ys),Math.max(...ys)];
+  el("jumpReturn").value="";menu.value="p"+joint.target;
+  el("showReturns").checked=true;el("holes").checked=true;
+  x=(l+r)/2;y=(b+t)/2;zoom=Math.min(canvas.clientWidth/(r-l+48),canvas.clientHeight/(t-b+48));
+  select();
+ };
+}
+if(views.increases&&Object.keys(views.increases).length){
+ const panel=el("increases");
+ panel.hidden=false;
+ const labels={length_mm:"较长一线",skew_mm:"端到端差",layer_mm:"分层差",return_mil:"回流最远",vias:"换层孔",peak_mm:"换层点累计差"};
+ const ids=Object.keys(views.increases);
+ panel.querySelector("summary").textContent=ids.length+" 对有局部指标增加 · 点击查看";
+ for(const id of ids){
+  const box=document.createElement("button");
+  const rows=Object.entries(views.increases[id]).map(([metric,[from,to]])=>{
+   const unit=metric==="vias"?"":metric==="return_mil"?" mil":" mm";
+   const digits=unit===" mm"?5:unit?1:0;
+   return labels[metric]+" "+fmt(from,digits)+" → "+fmt(to,digits)+unit;
+  });
+  box.textContent=id+"　"+rows.join("\n");
+  box.onclick=()=>{menu.value="p"+id;select();fit(true)};
+  panel.append(box);
+ }
+}
+const returnEdits=guard
+ ? guard.groups.flatMap(g=>g.stitches.map(s=>({...s,pair:g.pair})))
+ : localFit?.exchange_stitches||[];
+for(const [i,entry] of returnEdits.entries()){
+ const via=layerFit.vias.find(m=>m.index===entry.index);
+ const src=via.before.slice(1,3);
+ const j=measures.findIndex(r=>r.reference===via.before[0]&&r.before.every((v,k)=>v===src[k]));
+ if(j<0)continue;
+ const item=measures[j];
+ const button=document.createElement("button");
+ const distance=Math.hypot(via.after[1]-src[0],via.after[2]-src[1]);
+ button.textContent=entry.pair+" · 定位移动 "+fmt(distance,3)+" mil 的回流地孔";
+ button.id="stitch-"+(i+1);
+ button.onclick=()=>{
+  el("jumpReturn").value=String(j);
+  el("jumpReturn").onchange();
+  x=(src[0]+item.at[0])/2;
+  y=(src[1]+item.at[1])/2;
+  zoom=Math.min(canvas.clientWidth,canvas.clientHeight)/(item.old_mil+68);
+  draw();
+ };
+ el("stitchNav").append(button);
+}
+el("jumpReturn").onchange=()=>{
+ const r=measures[el("jumpReturn").value];
+ if(!r)return;
+ const pair=Object.keys(board.pairs).find(k=>board.pairs[k][0].slice(1,3).some(v=>v.net===r.net));
+ menu.value=pair?"p"+pair:"n"+r.net;
+ el("showReturns").checked=true;el("holes").checked=true;
+ select();[x,y]=r.at;
+ zoom=Math.min(canvas.clientWidth,canvas.clientHeight)/(2.7*Math.max(70,r.old_mil));draw()
+};
+for(const id of ["holes","pads","context","showMoves","showReturns","showVoids"])el(id).onchange=draw;
+let autoPortLayer=true;
+function portLayers(){
+ if(!autoPortLayer||!board.bus?.port)return;
+ document.querySelectorAll("#layers input").forEach((input,i)=>{
+  input.checked=menu.value!=="ports"||layers[i]==="Bottom";
+  if(input.checked)visible.add(layers[i]);else visible.delete(layers[i]);
+ });
+}
+el("layers").addEventListener("change",()=>{autoPortLayer=false});
+menu.onchange=()=>{el("jumpReturn").value="";portLayers();select();if(board.link||selectedEnvelope()||selectedPocket()||selectedRepair()||menu.value.startsWith("reuse-"))fit(Boolean(active.size))};window.onresize=()=>fit();
+const requested=decodeURIComponent(location.hash.slice(1));
+const atVia=(prefixFit||transition)?.groups.find(g=>requested.startsWith("via-"+g.pair+"-"));
+const stitchEntry=requested.match(/^stitch-([1-9]\d*)$/)&&el(requested);
+const key=atVia?.pair||requested||repairView?.pair||bypass?.pair||"";
+if(repairView){
+ const item=repairView;
+ const points=[["新增地孔",item.site],...item.moves.slice(0,1).map(m=>["联动地孔",m.after])];
+ for(const [i,[title,p]] of points.entries()){
+  const r=item.readings.find(v=>v.net===item.net&&v.after.every((u,k)=>u===p[k]));
+  const button=document.createElement("button");
+  button.id="site-"+i;
+  button.textContent=title+(r?"　"+fmt(r.old_mil,2)+" → "+fmt(r.new_mil,2)+" mil":"");
+  button.onclick=()=>{
+   menu.value="p"+item.pair;
+   el("holes").checked=true;el("showReturns").checked=true;el("jumpReturn").value="";
+   select();[x,y]=p;zoom=Math.min(canvas.clientWidth,canvas.clientHeight)/225;draw();
+  };
+  el("stitchNav").append(button);
+ }
+}
+if(views.feeds&&(!key||key.startsWith("feed-")&&Object.hasOwn(views.feeds.contacts,key.slice(5))))menu.value=key||"feed-"+Object.keys(views.feeds.contacts)[0];
+else if(board.bus?.port&&(!key||key==="ports")){
+ menu.value="ports";
+ portLayers();
+}
+else if(board.bus&&(!key||Object.hasOwn(board.bus.rows,key)))menu.value=key?"b"+key:menu.options[1].value;
+else if(board.link&&(!key||key==="full"))menu.value="full";
+else if(board.link?.clock&&key==="clock")menu.value="clock";
+else if((key==="placement"||key.startsWith("placement-"))&&board.moves?.length){
+ const id=key.slice("placement-".length);
+ if(board.alignments?.some(a=>a.failed===id))el("placementChoice").value=id;
+ positionInfo();
+ const a=selectedAlignment();menu.value=a?"p"+a.failed:"";
+}
+else if([board.exchanges,board.cuts,board.pockets,board.repairs].some(rows=>Object.hasOwn(rows||{},key))&&!views.before)menu.value=key;
+else if(reuse&&key.startsWith("reuse-")&&reuse.paths.some(r=>"reuse-"+r.signal===key))menu.value=key;
+else if(repairs.length&&(!key||key==="repair"))menu.value="local-1";
+else if(key.startsWith("local-")&&repairs[Number(key.slice(6))-1])menu.value=key;
+else if(key==="envelope"&&hasEnvelope)menu.value="envelope";
+else if(key)menu.value=Object.hasOwn(board.pairs,key)?"p"+key:"n"+key;
+select();fit(Boolean(key)||Boolean(selectedEnvelope())||menu.value==="full"||Boolean(board.bus));
+if(repairView&&key===repairView.pair)el("site-0").click();
+if(bypass&&key===bypass.pair){
+ const c=bypass.center;
+ x=c[0];y=c[1];zoom=Math.min(canvas.clientWidth,canvas.clientHeight)/245;
+ el("showReturns").checked=true;
+ draw();
+}
+if(stitchEntry)stitchEntry.click();
+if(atVia)el("transitionNav").querySelectorAll("button")[Number(requested.split("-").at(-1))-1]?.click();
+if((key==="placement"||key.startsWith("placement-"))&&board.moves?.length)fit(false,true);
+if(corner&&(key==="corner"||!key))el("turn").click();
+else if(slides&&key==="slides")el(joint?"steps":"joint").click();
+else if((joint&&(key==="corridor"||!key))||(slides&&!key))el("joint").click();
+else if((key==="returns"||(!key&&reuse))&&measures.length){
+ el("jumpReturn").selectedIndex=1;el("jumpReturn").onchange();
+}
+</script>
+</body>
+</html>

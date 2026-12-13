@@ -141,12 +141,24 @@ def _rotate(x, y, degrees):
 def read_dsn(text: str) -> dict:
     root = parse_sexpr(text)
     k = _unit_scale(root)
-    out = {"layers": [], "boundary": None, "rules": {}, "padstacks": {},
+    out = {"layers": [], "boundary": None, "rules": {}, "padstacks": {}, "keepouts": [],
            "pins": [], "nets": {}, "classes": {}, "geometry_warnings": []}
+    resolution = _kid(root, "resolution")
+    if resolution and len(resolution) > 2 and float(resolution[2]) > 0:
+        out["grid_mil"] = k / float(resolution[2])
 
     st = _kid(root, "structure") or []
     for lay in _kids(st, "layer"):
         out["layers"].append(lay[1])
+    for kind in ("keepout", "via_keepout", "wire_keepout"):
+        for item in _kids(st, kind):
+            label = item[1] if len(item) > 1 and isinstance(item[1], str) else kind
+            fields = [f for f in item[1:] if isinstance(f, list)]
+            if len(fields) != 1 or not fields[0]:
+                geometry = PadShape("unknown", "", (), exact=False)
+            else:
+                geometry = _pad_shape(fields[0], k)
+            out["keepouts"].append((kind, label, geometry))
     b = _kid(st, "boundary")
     if b:
         path = _kid(b, "path") or _kid(b, "rect")
@@ -195,8 +207,12 @@ def read_dsn(text: str) -> dict:
         if not shapes or any(not shape.copper_known for shape in shapes):
             out["geometry_warnings"].append(f"Padstack {ps[1]} has unsupported/ambiguous copper geometry")
 
-    images = {}
+    images, bodies = {}, {}
+    out["package_outlines"] = {}
     for img in _kids(lib, "image"):
+        bodies[img[1]] = [_pad_shape(row[1], k) for row in _kids(img, "outline")
+                           if len(row) == 2 and isinstance(row[1], list) and row[1]
+                           and row[1][0] in ("polygon", "rect", "circle")]
         pins = []
         for p in _kids(img, "pin"):
             fields = [v for v in p if not isinstance(v, list)]
@@ -207,12 +223,15 @@ def read_dsn(text: str) -> dict:
         images[img[1]] = pins
 
     placement = _kid(root, "placement") or []
+    out["locked_placements"] = []
     flip = _kid(_kid(placement, "place_control") or [], "flip_style")
     rotate_first = bool(flip and len(flip) > 1 and flip[1].lower() == "rotate_first")
     for comp in _kids(placement, "component"):
         img = comp[1]
         for pl in _kids(comp, "place"):
             ref = pl[1]
+            if _kid(pl, "lock_type") or _kid(pl, "fixed"):
+                out["locked_placements"].append(ref)
             px, py = float(pl[2]) * k, float(pl[3]) * k
             side = pl[4].lower() if len(pl) > 4 else "front"
             rot = float(pl[5]) if len(pl) > 5 and not isinstance(pl[5], list) else 0.0
@@ -226,6 +245,9 @@ def read_dsn(text: str) -> dict:
                     x = -x
                 return px + x, py + y
 
+            out["package_outlines"][ref] = tuple(
+                shape.mapped(place, "Bottom" if mirrored else "Top")
+                for shape in bodies.get(img, []) if shape.copper_known)
             for padstack, pid, x, y, raw in images.get(img, []):
                 rr = _kid(raw, "rotate")
                 prot = float(rr[1]) if rr else 0.0

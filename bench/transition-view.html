@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>换层点差分长度复核 · free-router</title>
+<style>
+:root{color-scheme:dark;--bg:#0a131c;--panel:#101f2c;--line:#293e4f;--muted:#98afbf;--p:#69ccff;--n:#ffa667;--g:#60e4b4}
+*{box-sizing:border-box}
+body{margin:0 auto;padding:clamp(12px,2vw,30px);max-width:1600px;background:var(--bg);color:#edf5ff;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header,.bar,.row,.tabs,footer,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+header,footer,.bar,.row{justify-content:space-between}
+h1{font-size:23px;letter-spacing:.02em;font-weight:600;margin:0}
+small,.note,label,footer,#summary{color:var(--muted);font-size:12px}
+.brand{font:600 11px/1.8 Consolas,monospace;color:var(--g);letter-spacing:.16em}
+main{display:grid;grid-template-columns:minmax(0,1fr) 345px;gap:14px;margin:18px 0 12px}
+section,aside{border:1px solid var(--line);border-radius:13px;background:var(--panel);min-width:0;overflow:hidden}
+.bar,.legend{padding:13px 15px}
+.legend{gap:14px}
+button,select{color:#dce7f0;font:inherit;font-size:13px;border:1px solid #345061;background:#142939;cursor:pointer;border-radius:7px;padding:6px 12px}
+button.on{border-color:#5fd7b0;color:#7aefca;background:#153d39}
+button:hover,select:hover{border-color:#c5e9ff}
+canvas{width:100%;height:clamp(400px,61vh,780px);cursor:grab;display:block;touch-action:none;background:#08131e;border-block:1px solid var(--line)}
+canvas:active{cursor:grabbing}
+label{display:flex;gap:5px;cursor:pointer}
+input{accent-color:#68d9bb;margin:0}
+aside{padding:17px}
+select{width:100%;max-width:100%;font-weight:600}
+.metric{font-size:24px;line-height:1.6;letter-spacing:.02em}
+.green{color:var(--g)}.p{color:var(--p)}.n{color:var(--n)}
+.group{margin-top:15px;border-top:1px solid var(--line);padding-top:12px}
+.group>.row:first-child{margin-bottom:5px}
+.item{font-size:13px;padding:5px 0}
+.dash{color:var(--muted);padding:0 5px}
+#zones:not(:empty){padding:0 15px 13px}#zones button{font-size:12px}
+#changes button{margin:3px 4px 3px 0;font-size:12px}
+#numbers>div{display:grid;grid-template-columns:1fr 76px 76px;gap:5px;text-align:right;padding:3px 0;font-size:13px}
+#numbers>div>span:first-child{text-align:left}
+#numbers>div:first-child{color:var(--muted)}
+footer{align-items:flex-start}
+#blockers{margin:0 0 14px;padding:13px 16px}#obstacles{margin-top:9px}#obstacles button{font-size:12px}#obstacles .on{border-color:#d9a6ff;color:#efcaff;background:#34264a}
+#launch{padding:13px 16px;margin-bottom:14px}
+#launchGrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 24px;margin-top:8px}
+#launchGrid>div{display:grid;grid-template-columns:1fr 1.2fr 1.2fr 1.2fr;gap:5px;align-items:baseline;font-size:12px;padding:6px 0;border-top:1px solid var(--line)}
+#launchGrid span{overflow-wrap:anywhere}#launchGrid span:not(:first-child){text-align:right}
+@media(max-width:1130px){#launchGrid{grid-template-columns:100%}}
+#hash{font:11px/1.5 Consolas,monospace;overflow-wrap:anywhere;color:#9bb4c4}
+@media(max-width:920px){main{grid-template-columns:100%}canvas{height:48vh;min-height:300px}h1{font-size:19px}.bar,.legend,aside{padding:12px}.legend{gap:10px}button{padding:5px 9px}}
+#overview{margin-top:14px;padding:12px 14px}
+#tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin:8px 0}
+#tiles button{padding:9px 12px;text-align:left;background:#0b1925;font-size:13px}
+#tiles button.on{background:#12372f}
+#tiles small{display:block}
+#guardLinks button{padding:3px 9px;font-size:12px}
+@media(max-width:600px){#tiles{display:flex;overflow-x:auto;scroll-snap-type:x mandatory}#tiles button{min-width:182px;scroll-snap-align:start}}
+</style>
+<header>
+ <div><div class="brand">FREE-ROUTER &nbsp; / &nbsp; PCB</div><h1>换层点的差分长度</h1><div class="note" id="progress"></div></div>
+ <div><div id="summary"></div><div class="green" id="counts"></div></div>
+</header>
+<section hidden id="overview">
+ <div class="row"><b>换层峰值变化</b><small>点击差分对查看铜线 · 回流孔距按该对所有测点求和</small></div>
+ <div id="tiles"></div>
+ <div id="guardLinks" class="tabs"><span id="guardTitle"></span><small>紫框标出额外一格余量检查未通过的位置。切换前后版本可对照。</small></div>
+</section>
+<main>
+<section>
+ <div class="bar">
+  <div class="tabs"><button id="before">优化前</button><button id="after" class="on">优化后</button></div>
+  <div class="tabs"><button id="all">整板</button><button id="pair">整对</button><button id="focus" class="on">换层点</button></div>
+ </div>
+ <canvas aria-label="差分对、信号过孔与最近回流孔的俯视图"></canvas>
+ <div class="legend">
+  <span class="p">━ P</span><span class="n">━ N</span>
+  <label><input type="checkbox" id="links" checked><span class="green">回流距离</span></label>
+  <label><input type="checkbox" id="ghost" checked>虚线叠加另一版</label>
+  <label><input type="checkbox" id="context" checked>相邻网络</label>
+  <label><input type="checkbox" id="pads" checked>焊盘</label>
+ </div>
+ <div class="tabs" id="zones"></div>
+</section>
+<aside>
+ <select id="menu" aria-label="选择差分对"></select>
+ <div class="row item p" id="positive"></div>
+ <div class="row item n" id="negative"></div>
+ <div class="group">
+  <div class="row"><span>最大局部长度差</span><small>两端分别计算 · mm</small></div>
+  <div class="metric" id="peak"></div>
+  <div class="note" id="delta"></div>
+  <div class="note" id="coupling"></div>
+ </div>
+ <div class="group">
+  <div class="row"><span>逐点复核</span><small>按端点顺序</small></div>
+  <div id="changes"></div>
+  <div id="numbers"></div>
+ </div>
+ <div class="group">
+  <div class="row"><span>最近回流孔</span><small>中心距 · mil</small></div>
+  <div id="return"></div>
+ </div>
+ <div class="group">
+  <div class="row"><span>整对端到端长度差</span><small>含孔壁 · mm</small></div>
+  <div class="row"><b id="end"></b><span id="limit" class="note"></span></div>
+ </div>
+</aside>
+</main>
+<section id="launch" hidden>
+ <div class="row"><b>出线到首次靠近另一根线的距离</b><small id="versionNames">优化前 → 优化后 · mil</small></div>
+ <div class="note" id="launchNote"></div>
+ <div id="launchGrid"></div>
+</section>
+<section id="blockers" hidden>
+ <b id="ceiling"></b>
+ <div class="note" id="limitsNote"></div>
+ <div id="obstacles" class="tabs"></div>
+</section>
+<footer><div>拖动平移 · 滚轮缩放 · 空格切换版本<br>各层叠加显示，绿色连线仅标记孔距。数值按导出的几何路径计算。</div>
+<div><span id="tag"></span> · tracks.json · SHA-256<div id="hash"></div></div></footer>
+<script>
+"use strict";
+const data=/*DATA*/null;
+const el=id=>document.getElementById(id), canvas=document.querySelector("canvas"),ctx=canvas.getContext("2d");
+const label=(id,s)=>el(id).textContent=s, node=(tag,s,cls="")=>Object.assign(document.createElement(tag),{textContent:s,className:cls});
+const fixed=(v,n=4)=>v.toFixed(n), mm=v=>fixed(v,3);
+let r,index=0,state=1,cx,cy,scale,drag,view="focus";
+const named={Top:"顶层",Bottom:"底层"};
+const incoming=(s,k)=>k?s.at:s.before_at,ground=(s,k)=>k?s.after:s.before;
+let focusObjects=[],focusPoints=[];
+function showLimits(){
+ focusObjects=[];
+ const b=r.bounds;el("blockers").hidden=!b||b.status==="indeterminate";
+ if(el("blockers").hidden)return;
+ const ceiling=b.max_gain_mm<1e-6?"小于 0.000001 mm":"约 "+fixed(b.max_gain_mm,6)+" mm";
+ label("ceiling",r.id+"　局部模型的改善上限"+ceiling);
+ label("limitsNote","按"+(data.alternate?"新方案":"优化后")+"几何、单轴 ±"+data.box+" mil 重新估算，固定走线方向、避障边界和回流孔分配。"+
+   (b.status==="below_threshold"?"该上限低于 0.005 mm 的收录门槛。":"实际可用增益需要重布和复核。")+
+   " 选择下方约束查看涉及的铜线与过孔。");
+ const buttons=el("obstacles");buttons.replaceChildren();
+ const seen=new Set();
+ for(const t of b.active){
+  let title,parts;
+  if(t.constraint==="clearance"){
+   parts=t.objects;
+   if(parts.some(o=>!Number.isInteger(o.index)||!["Via","Track"].includes(o.kind)))continue;
+   title=parts.map(o=>(o.kind==="Via"?"孔 ":"线 ")+o.index).join(" ↔ ");
+  }else if(t.constraint==="minimum_length"){
+   parts=[{kind:"Track",index:t.indices[0]}];title="短线 "+parts[0].index;
+  }else if(t.constraint==="return"){
+   parts=[{kind:"Via",index:t.indices[0]}];title="孔 "+parts[0].index+" 回流";
+   const [n,x,y]=data.vias[1][parts[0].index],pt=r.readings.find(q=>q.net===n&&q.at[0]===x&&q.at[1]===y);
+   if(pt){
+    const j=data.vias[1].findIndex(([g,a,b])=>g===pt.reference&&a===pt.after[0]&&b===pt.after[1]);
+    if(j>=0)parts.push({kind:"Via",index:j});
+   }
+  }else continue;
+  if(seen.has(title))continue;
+  seen.add(title);
+  const btn=node("button",title);
+  btn.onclick=()=>{
+   focusObjects=parts;
+   if(!state)mode(1);
+   fit("object");
+   for(const b of buttons.children)b.classList.toggle("on",b===btn);
+  };
+  buttons.append(btn);
+ }
+}
+function objectPoints(o){
+ if(o.kind==="Via")return [data.vias[1][o.index].slice(1,3)];
+ const w=data.lines[1][o.index];return [w.slice(2,4),w.slice(4,6)];
+}
+function rows(){
+ const s=data.stats;
+ if(data.alternate){
+  document.title=document.querySelector("h1").textContent="差分换层方案对照";
+  label("before","原方案");label("after","新方案");label("versionNames","原方案 → 新方案 · mil");
+ }
+ if(data.joint){
+  document.title=document.querySelector("h1").textContent="共用地孔与差分走线";
+  label("progress","调整的差分对 · 回流孔中心距合计缩短 "+mm(s.return_gain_mil)+" mil");
+ }
+ else if(data.alternate)label("progress","两版整板峰值  "+data.peaks.map(v=>fixed(v)).join("  →  ")+" mm");
+ else if(data.history.length>1)label("progress","整板峰值  "+[data.peaks[0],...data.history.map(k=>k[1][1])].map(v=>fixed(v)).join("  →  ")+" mm");
+ label("summary",data.layers.length+" 层 · "+s.nets+" 个网络 · "+s.vias+" 个过孔 · 三项离线检查通过");
+ const holes=s.moved_signal||s.moved_ground?"移动 "+s.moved_signal+" 个信号孔、"+s.moved_ground+" 个地孔":"全部过孔位置不变";
+ label("counts",holes+" · 标称间距平行段"+(s.parallel_gain_mm<0?"减少 ":"增加 ")+mm(Math.abs(s.parallel_gain_mm))+" mm");
+ if(s.parallel_gain_mm < -1e-6)el("counts").className="n";
+ if(data.comparison?.status==="tradeoff")label("progress",el("progress").textContent+" · 各项指标有取舍");
+ for(const [i,d] of data.rows.entries()){
+  const opt=node("option",d.id+"　"+d.nets.join(" / ")+(d.edits.length?"":"　保持"));
+  opt.value=i;el("menu").append(opt);
+ }
+}
+function showComparison(){
+ const report=data.comparison;
+ if(!report)return;
+ if(!data.alternate)document.title=document.querySelector("h1").textContent="差分换层与回流复核";
+ el("overview").hidden=false;
+ const metrics=Object.values(report.pairs).flatMap(p=>p.metrics);
+ const count=s=>metrics.filter(v=>v.change===s).length;
+ label("progress",metrics.length+" 项比较　"+count("better")+" 改善 · "+count("same")+" 持平 · "+count("worse")+" 退步");
+ for(const [i,d] of data.rows.entries()){
+  const m=report.pairs[d.id].metrics;
+  const tile=node("button","","tile");
+  tile.dataset.pair=d.id;
+  const [a,b]=d.steps.map(s=>s.peak_mm);
+  const name=node("div","","row");
+  const better=m.filter(v=>v.change==="better").length,worse=m.filter(v=>v.change==="worse").length;
+  const msg=worse?better+" 改善 · "+worse+" 退步":better?better+" 项改善":"持平";
+  name.append(node("strong",d.id),node("small",msg,worse?"n":""));
+  const change=(value,unit)=>Math.abs(value)<1e-6?"持平":(value>0?"+":"−")+fixed(Math.abs(value),4)+" "+unit;
+  tile.append(name,node("div",fixed(a)+" → "+fixed(b)+" mm",a>b+1e-6?"green":""),
+   node("small","平行段 "+change(d.parallel_gain_mm,"mm")),node("small","回流孔距 "+change(-d.return_gain_mil,"mil")));
+  tile.onclick=()=>{select(i);location.hash=encodeURIComponent(d.id)};
+  el("tiles").append(tile);
+ }
+ if(!data.guard_markers){el("guardLinks").style.display="none";return}
+ const ids=k=>[...new Set(data.guard_markers[k].map(s=>s.via))];
+ label("guardTitle","地孔栅格余量不足　"+ids(0).length+" → "+ids(1).length+" 个");
+ for(const id of new Set([...ids(0),...ids(1)])){
+  const open=ids(1).includes(id);
+  const btn=node("button","孔 "+id+" · "+(open?"待复核":"已改善"),open?"n":"green");
+  btn.onclick=()=>{
+   const k=open?1:0;
+   const xy=data.vias[k][id].slice(1,3);
+   const i=data.rows.findIndex(d=>d.readings.some(v=>ground(v,k).every((x,j)=>x===xy[j])));
+   if(i<0)return;
+   select(i);
+   const v=r.readings.find(v=>ground(v,k).every((x,j)=>x===xy[j]));
+   const step=r.steps[k].steps.findIndex(s=>["p","n"].some(key=>s[key+"_xy"].every((x,j)=>x===incoming(v,k)[j])));
+   index=Math.max(0,step);el("links").checked=true;mode(k);fit("focus");
+   history.replaceState(null,"","#"+r.id);
+  };
+  el("guardLinks").append(btn);
+ }
+}
+function showLaunch(){
+ const grid=el("launchGrid");grid.replaceChildren();el("launch").hidden=!r.launches.length;
+ const p=r.pitch, thresholds=[p+.5,2*p,2*p+4];
+ label("launchNote","从焊盘端沿本线量到首次进入指定中心距范围的位置。标称中心距 "+fixed(p,2)+" mil。橙色表示这段距离变长，绿色表示缩短。");
+ for(const leg of ["P","N"]){
+  const box=node("div","");
+  box.append(node("span",leg+" · 焊盘"),...thresholds.map(t=>node("span","≤ "+fixed(t,2),"note")));
+  for(const e of r.launches.filter(s=>s.leg===leg)){
+   box.append(node("span",e.pad));
+   e.old.forEach((a,j)=>{
+    const b=e.new[j],delta=b-a;
+    box.append(node("span",Math.abs(delta)<.0005?fixed(a,3):fixed(a,3)+" → "+fixed(b,3),
+                    delta>.0005?"n":delta<-.0005?"green":""));
+   });
+  }
+  grid.append(box);
+ }
+}
+function select(i){
+ el("menu").value=i;r=data.rows[i];index=0;
+ for(const b of el("tiles").children)b.classList.toggle("on",b.dataset.pair===r.id);
+ for(const [j,id] of ["positive","negative"].entries()){
+  el(id).replaceChildren(node("span",(j?"N   ":"P   ")+r.nets[j]),node("span",r.ends[j].join(" → ")));
+ }
+ const [a,b]=r.steps.map(v=>v.peak_mm);
+ el("peak").replaceChildren(node("span",fixed(a)),node("span"," → ","dash"),node("span",fixed(b),b>a+1e-7?"n":"green"));
+ if(data.joint&&r.edits.length)label("delta","平行段 +"+mm(r.parallel_gain_mm)+" mm · 回流孔距合计 −"+mm(r.return_gain_mil)+" mil");
+ else label("delta",b-a>1e-7?"增加 "+fixed(b-a)+" mm":a-b<1e-7?"峰值不变":"降低 "+fixed(a-b)+" mm，降幅 "+fixed(100*(a-b)/a,1)+"%");
+ const gain=r.parallel_gain_mm;
+ label("coupling","标称间距平行段  "+r.parallel_mm.map(v=>fixed(v,3)).join(" → ")+" mm");
+ el("coupling").className=Math.abs(gain)<1e-6?"note":gain<0?"note n":"note green";
+ label("limit","工程上限 "+fixed(r.limit,3));
+ el("changes").replaceChildren();
+ for(const [k,s] of r.steps[1].steps.entries()){
+  const btn=node("button",(k+1)+" · "+s.layers.map(l=>named[l]||l).join(" → "));
+  btn.onclick=()=>{index=k;mode(state);fit("focus")};el("changes").append(btn);
+ }
+ const zones=el("zones");zones.replaceChildren();
+ if(r.zones.length)zones.append(node("small","局部放大 · "+r.counts.join(" → ")+" 段"));
+ for(const [j,[n,layer,pts]] of r.zones.entries()){
+  const btn=node("button",(j+1)+" · "+(named[layer]||layer)+" "+(r.nets[0]===n?"P":"N"));
+  btn.onclick=()=>{
+   focusPoints=pts;fit("changed");
+   for(const b of zones.querySelectorAll("button"))b.classList.toggle("on",b===btn);
+  };
+  zones.append(btn);
+ }
+ const moved=r.readings.some(v=>v.at.some((n,j)=>n!==v.before_at[j]));
+ showLaunch();showLimits();mode(state);fit(r.zones.length&&!moved?"pair":"focus");
+}
+function partners(v,k){
+ const q=ground(v,k);
+ return r.shared.filter(w=>w.reference===v.reference&&ground(w,k).every((x,j)=>x===q[j]));
+}
+function mode(k){
+ state=k;
+ for(const [i,id] of ["before","after"].entries())el(id).classList.toggle("on",i===k);
+ [...el("changes").children].forEach((v,i)=>v.classList.toggle("on",i===index));
+ const area=el("numbers"), steps=r.steps.map(t=>t.steps[index]);area.replaceChildren();
+ for(const [title,key] of [["长度 / mm",null],["从起点算差值","forward_mm"],["从终点算差值","reverse_mm"],["P 累计","prefix_p"],["N 累计","prefix_n"]]){
+  const row=node("div","");
+  row.append(node("span",title),...steps.map((s,i)=>node("span",key?fixed(s[key]):el(i?"after":"before").textContent,i===state?"green":"")));
+  area.append(row);
+ }
+ const box=el("return"), nearby=new Set();box.replaceChildren();
+ for(const key of ["p","n"]){
+  const xy=steps[1][key+"_xy"];
+  const entry=r.readings.find(v=>v.at[0]===xy[0]&&v.at[1]===xy[1]);
+  const row=node("div","","row item");
+  const obj=steps[1][key];
+  row.append(node("span",key.toUpperCase()+" · "+(typeof obj==="number"?"孔 "+obj:obj),key),
+     entry?node("span",fixed(entry.old_mil,3)+" → "+fixed(entry.new_mil,3),entry.old_mil-entry.new_mil>1e-7?"green":""):node("small","端子换层"));
+  box.append(row);
+  if(entry)for(const w of partners(entry,k))nearby.add(w);
+ }
+ for(const w of nearby){
+  const row=node("div","","row item");row.style.color="#d5aaff";
+  row.append(node("span",w.partner+" · "+w.net+" 共用"),node("span",mm(w.old_mil)+" → "+mm(w.new_mil)));
+  box.append(row);
+ }
+ label("end",fixed(r.steps[k].skew_mm,6));label("hash",data.hashes[k]);label("tag",data.alternate?(k?"新方案":"原方案"):(k?"优化后":"优化前"));
+ if(scale)draw();
+}
+function fit(id){
+ view=id;
+ for(const tag of ["all","pair","focus"])el(tag).classList.toggle("on",tag===id);
+ const pts=[];
+ if(id==="changed")pts.push(...focusPoints);
+ else for(const b of el("zones").querySelectorAll("button"))b.classList.remove("on");
+ if(id!=="object")for(const btn of el("obstacles").children)btn.classList.remove("on");
+ if(id==="object")for(const obj of focusObjects)pts.push(...objectPoints(obj));
+ if(id==="all")pts.push(data.span.slice(0,2),data.span.slice(2));
+ if(id==="pair")for(const board of data.lines)for(const [n,,x,y,u,v] of board)if(r.nets.includes(n))pts.push([x,y],[u,v]);
+ if(id==="focus")for(let k=0;k<2;k++){
+  const step=r.steps[k].steps[index];
+  for(const key of ["p","n"]){
+   const c=step[key+"_xy"];pts.push(c);
+   for(const v of r.readings)if(incoming(v,k).every((x,j)=>x===c[j])){
+    pts.push(ground(v,k),...partners(v,k).map(w=>incoming(w,k)));
+   }
+  }
+ }
+ const xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]);
+ const [x,y,u,v]=[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)];
+ cx=(x+u)/2;cy=(y+v)/2;
+ const border=id==="all"?40:id==="pair"?48:id==="changed"?data.box+12:44;
+ scale=Math.min(canvas.clientWidth/(u-x+2*border),canvas.clientHeight/(v-y+2*border));
+ draw()
+}
+function draw(){
+ const ratio=devicePixelRatio||1;
+ canvas.width=canvas.clientWidth*ratio;canvas.height=canvas.clientHeight*ratio;
+ ctx.translate(canvas.width/2,canvas.height/2);ctx.scale(ratio*scale,-ratio*scale);ctx.translate(-cx,-cy);
+ ctx.lineJoin=ctx.lineCap="round";
+ const [x,y,u,v]=data.span;
+ ctx.strokeStyle="#577187";ctx.lineWidth=1/scale;ctx.strokeRect(x,y,u-x,v-y);
+ function line(a,b,c,d,width,color){
+  ctx.strokeStyle=color;ctx.lineWidth=width;ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(c,d);ctx.stroke();
+ }
+ function disc(a,b,w,color,stroke=false){
+  ctx.beginPath();ctx.arc(a,b,w,0,2*Math.PI);
+  if(stroke){ctx.strokeStyle=color;ctx.lineWidth=1.4/scale;ctx.stroke()}
+  else{ctx.fillStyle=color;ctx.fill()}
+ }
+ const ink=n=>n===r.nets[0]?"#69ccff":"#ffa667";
+ const wires=data.lines[state],holes=data.vias[state];
+ if(el("context").checked)for(const [n,k,a,b,c,d,w] of wires)if(!r.nets.includes(n))line(a,b,c,d,w,k==="Top"?"#263c4d":"#1e3041");
+ if(el("pads").checked)for(const [n,,points,rad] of data.pads){
+  const color=r.nets.includes(n)?"#768b9e":"#2c4151";
+  if(points.length===1)disc(...points[0],rad,color);
+  else if(points.length){
+   ctx.beginPath();ctx.moveTo(...points[0]);for(const p of points.slice(1))ctx.lineTo(...p);
+   if(points.length>2){ctx.closePath();ctx.fillStyle=color;ctx.fill()}
+   if(rad>0){ctx.lineWidth=rad*2;ctx.strokeStyle=color;ctx.stroke()}
+  }
+ }
+ for(const [n,,a,b,c,d,w] of wires)if(r.nets.includes(n))line(a,b,c,d,w,ink(n));
+ const references=el("links").checked?[...new Set([...r.readings,...r.readings.flatMap(v=>partners(v,state))])]:[];
+ for(const [n,a,b,w,h] of holes){
+  const ref=references.some(v=>ground(v,state)[0]===a&&ground(v,state)[1]===b);
+  if(!ref&&!r.nets.includes(n)&&!el("context").checked)continue;
+  disc(a,b,w/2,ref?"#60e4b4":r.nets.includes(n)?ink(n):"#3c5261");
+  disc(a,b,h/2,"#07141d");
+ }
+ if(el("ghost").checked){
+  ctx.setLineDash([5/scale,4/scale]);
+  for(const i of (state?r.removed:r.edits)){
+   const [,,a,b,c,d]=data.lines[1-state][i];
+   line(a,b,c,d,1.35/scale,"#f8fbffc9");
+  }
+  for(const [i,[n,a,b,w]] of data.vias[1-state].entries()){
+   const ref=references.some(v=>ground(v,1-state)[0]===a&&ground(v,1-state)[1]===b);
+   if((r.nets.includes(n)||ref)&&(holes[i][1]!==a||holes[i][2]!==b))disc(a,b,w/2,"#fff",true);
+  }
+  ctx.setLineDash([]);
+ }
+ for(const v of references){
+  const p=incoming(v,state),q=ground(v,state);
+  line(...p,...q,3/scale,"#0a2620");line(...p,...q,1.7/scale,v.partner?"#d5aaff":"#60e4b4");
+  if(v.partner)disc(...p,10,"#d5aaff",true);
+ }
+ if(view==="object")for(const obj of focusObjects){
+  const [a,b]=objectPoints(obj);
+  if(!b)disc(...a,data.vias[1][obj.index][3]/2+1.6,"#eeaaff",true);
+  else {line(...a,...b,3.4/scale,"#381546");line(...a,...b,2/scale,"#f0afff")}
+ }
+ if(view==="pair"||view==="all")for(const key of ["p","n"])disc(...r.steps[state].steps[index][key+"_xy"],Math.max(11,6/scale),"#f8faff",true);
+ if(data.guard_markers&&el("links").checked){
+  for(const mark of data.guard_markers[state]){
+   const xy=holes[mark.via].slice(1,3);
+   if(!references.some(v=>ground(v,state).every((x,j)=>x===xy[j])))continue;
+   const [a,b]=mark.center,w=mark.size;
+   ctx.fillStyle="#da83fa78";ctx.fillRect(a-w/2,b-w/2,w,w);
+   ctx.strokeStyle="#f5afff";ctx.lineWidth=2/scale;ctx.strokeRect(a-w/2,b-w/2,w,w);
+  }
+ }
+ // Physical ruler, scaled at the current zoom.
+ const unit=[.025,.05,.1,.2,.5,1,2,5,10,20].filter(v=>v*scale/.0254<canvas.clientWidth*.26).pop();
+ if(unit){
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  const len=unit*scale/.0254,h=canvas.clientHeight;
+  ctx.fillStyle="#091620ed";ctx.fillRect(8,h-42,Math.max(len+20,80),34);
+  ctx.fillStyle="#bdd1dd";ctx.font="12px Consolas,monospace";ctx.fillText(unit+" mm",18,h-26);
+  line(18,h-17,18+len,h-17,1.5,"#ccdeea");for(const p of [18,18+len])line(p,h-20,p,h-14,1.5,"#ccdeea");
+ }
+}
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,cx,cy]};
+canvas.onpointermove=e=>{if(drag){cx=drag[2]-(e.clientX-drag[0])/scale;cy=drag[3]+(e.clientY-drag[1])/scale;draw()}};
+canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+canvas.onwheel=e=>{e.preventDefault();const old=scale;scale=Math.max(.02,Math.min(90,scale*Math.exp(-e.deltaY*.0016)));
+ cx+=(e.offsetX-canvas.clientWidth/2)*(1/old-1/scale);cy-=(e.offsetY-canvas.clientHeight/2)*(1/old-1/scale);draw()};
+for(const id of ["links","ghost","context","pads"])el(id).onchange=draw;
+for(const id of ["all","pair","focus"])el(id).onclick=()=>fit(id);
+el("before").onclick=()=>{if(view==="object")fit("focus");mode(0)};el("after").onclick=()=>mode(1);
+el("menu").onchange=()=>{select(Number(el("menu").value));location.hash=encodeURIComponent(r.id)};
+window.onkeydown=e=>{if(e.code==="Space"&&e.target===document.body){e.preventDefault();el(state?"before":"after").click()}};
+window.onresize=()=>fit(view);
+window.onhashchange=()=>{const i=data.rows.findIndex(t=>encodeURIComponent(t.id)===location.hash.slice(1));if(i>=0&&data.rows[i]!==r)select(i)};
+rows();
+showComparison();
+select(Math.max(0,data.rows.findIndex(t=>encodeURIComponent(t.id)===location.hash.slice(1))));
+</script>
+</html>

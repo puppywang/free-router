@@ -261,5 +261,30 @@ class TestIntegration(unittest.TestCase):
         self.assertEqual(si_md({"cases": [{"name": "x", "metrics": {"si": None}}]}, {}), [])
 
 
+class TestReturnCover(unittest.TestCase):
+    @staticmethod
+    def paths():
+        return [dict(net=f"SIG{i}", plane_nets=["GND"], refs=["Inner1/GND", "Inner4/GND"],
+                     missing=True, need="via", at=(x, 0), limit_mil=100)
+                for i, x in enumerate([0, 20, 150])]
+
+    def test_shared_site_preserves_best_worst_distance(self):
+        from free_router.si import return_via_subset
+        sites = [(0, 2), (10, 0), (20, 3), (150, 12)]
+        self.assertEqual(return_via_subset(self.paths(), sites, "GND", {"Inner1", "Inner4"}), [1, 3])
+        # When the last target has a close site, do not make the worst case
+        # 10 mil just to save a hole.
+        sites[-1] = (150, 2)
+        self.assertEqual(return_via_subset(self.paths(), sites, "GND", {"Inner1", "Inner4"}), [0, 2, 3])
+
+    def test_uncovered_planes_or_too_distant_sites_are_not_accepted(self):
+        from free_router.si import return_via_subset
+        with self.assertRaisesRegex(ValueError, "planes"):
+            return_via_subset(self.paths(), [(60, 0)], "GND", {"Inner1"})
+        with self.assertRaisesRegex(ValueError, "eligible"):
+            return_via_subset(self.paths(), [(0, 0)], "GND", {"Inner1", "Inner4"})
+        self.assertEqual(return_via_subset(self.paths(), [], "VCC", {"Inner1", "Inner4"}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

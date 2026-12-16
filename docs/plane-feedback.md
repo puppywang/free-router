@@ -4,6 +4,8 @@
 
 [线上原布局最终复核](file:///E:/HomeProject/free-router/runs/feedback-20261214/return80.html) · [标准测试布局](file:///E:/HomeProject/free-router/runs/feedback-20261214/main.html) · [原始布线报告](file:///E:/HomeProject/free-router/runs/feedback-20261214/routed/report.json) · [独立复算](file:///E:/HomeProject/free-router/runs/feedback-20261214/routed-review.json) · [线上保存记录](file:///E:/HomeProject/free-router/docs/editor-planes.md)
 
+> 2026-12-16 后续：“约 2.6 µm 最小余量”拆开测量后，差分线到无关过孔避空的最小余量为 3.472 mil。0.101 mil 只出现在本对伴线孔处，是孔距下限的构造值。真正偏薄的是地孔焊环，已用 [`fit-ground`](ground-fit.md) 从 0.103 mil 放宽到 1.692 mil，最远回流从 79.3 mil 降到 73.9 mil。
+
 在页面的“地平面避空估算”中选择最小余量，视图会定位到对应过孔。橙圈表示按源文档实测间距重建的非地过孔避空。圆圈内隐藏的地铜、焊盘开窗和边界形状需要由立创重铺铜确认。
 
 ## 构造与复核

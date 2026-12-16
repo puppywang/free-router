@@ -185,7 +185,16 @@ def run(args):
     series = _read(args.channels) if args.channels else layout_relief.infer_channels(before)
     locked = sorted(set(args.lock_net))
     require(set(locked) <= set(before.nets()), "Unknown locked net")
-    if getattr(args, "reinforce_returns", False):
+    if getattr(args, "fit_ground", False):
+        from . import fit_ground
+
+        result, plan = fit_ground.optimize(
+            before, goal=args.margin_goal, target=args.target_mil, reach=args.reach,
+            max_add=args.max_add, prune=args.prune, locked=locked,
+        )
+        review_job = fit_ground.review
+        schema = "fit-ground/v1"
+    elif getattr(args, "reinforce_returns", False):
         from . import reinforce_returns
 
         result, plan = reinforce_returns.optimize(before, target=args.target_mil, locked=locked)
@@ -299,6 +308,8 @@ def run(args):
                 **(
                     {"return_gain_mil": audit["return_gain_mil"]}
                     if schema == "reinforce-returns/v1"
+                    else {"objectives": audit["objectives"]}
+                    if schema == "fit-ground/v1"
                     else {"pairs": len(plan["groups"])}
                 ),
                 "verified": args.verify,

@@ -341,6 +341,7 @@ def summary(board, cfg, goal):
         "ground_vias": len(m),
         "minimum_margin_mil": min(m.values()),
         "below_goal": sum(x < goal - 1e-7 for x in m.values()),
+        "margin_deficit_mil": sum(max(0.0, goal - x) for x in m.values()),
         "worst_return_mil": max(r.values()),
         "return_sum_mil": sum(r.values()),
     }
@@ -420,9 +421,11 @@ def _improved(a, b):
         b["minimum_margin_mil"] >= a["minimum_margin_mil"] - 1e-7
         and b["below_goal"] <= a["below_goal"]
         and b["worst_return_mil"] <= a["worst_return_mil"] + 1e-7
+        and b["margin_deficit_mil"] <= a["margin_deficit_mil"] + 1e-7
         and (
             b["minimum_margin_mil"] > a["minimum_margin_mil"] + 1e-7
             or b["below_goal"] < a["below_goal"]
+            or b["margin_deficit_mil"] < a["margin_deficit_mil"] - 1e-3
             or b["worst_return_mil"] < a["worst_return_mil"] - 1e-7
             or b["vias"] < a["vias"]
         )

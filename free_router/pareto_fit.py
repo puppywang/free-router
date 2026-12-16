@@ -29,6 +29,19 @@ from .return_balance import _xy
 from .si import run_si
 
 
+def margin_failures(before, after, goal):
+    """Ground vias left below ``min(old margin, goal)``; ``None`` without calibration."""
+    cfg = before.source.get("plane_feedback")
+    if goal is None or not cfg:
+        return set()
+    from .fit_ground import margins
+
+    old, new = margins(before, cfg), margins(after, cfg)
+    if old.keys() != new.keys():
+        return set(new)
+    return {i for i, m in new.items() if m < min(old[i], goal) - 1e-7}
+
+
 def _anchors(board, d, model):
     """A pad can short several successive edges. Hold their common vertices."""
     _, equal, limits, free, copper, _ = model
@@ -236,6 +249,7 @@ def _search(
     rejected,
     limit,
     plane_aware,
+    margin_goal=None,
 ):
     base = parallel_fit.measure(board, d)
     front = []
@@ -263,6 +277,15 @@ def _search(
                     stats["plane_retries"] += 1
                     pins.update(bad)
                     continue
+                thin = margin_failures(board, trial, margin_goal)
+                if thin:
+                    movable = thin.intersection(sites) - pins
+                    if movable:
+                        stats["margin_retries"] += 1
+                        pins.update(movable)
+                        continue
+                    rejected["Ground margin regression"] += 1
+                    break
                 key = tuple(_ends(trial.segs[i]) for i in built[0][4]) + tuple(
                     _xy(trial.vias[i]) for i in sites
                 )
@@ -318,7 +341,15 @@ def _search(
 
 
 def optimize(
-    board, z, series=(), *, locked=(), reach=18.0, budget=60000, plane_aware=False
+    board,
+    z,
+    series=(),
+    *,
+    locked=(),
+    reach=18.0,
+    budget=60000,
+    plane_aware=False,
+    margin_goal=None,
 ):
     validate_z(board, z)
     require(
@@ -326,7 +357,8 @@ def optimize(
         and 0 < reach <= 24
         and type(budget) is int
         and budget >= 0
-        and type(plane_aware) is bool,
+        and type(plane_aware) is bool
+        and (margin_goal is None or (math.isfinite(margin_goal) and 0 <= margin_goal <= 20)),
         "Invalid Pareto bounds",
     )
     locked = protected(board) | set(locked)
@@ -383,6 +415,7 @@ def optimize(
             rejected,
             limit,
             plane_aware,
+            margin_goal,
         )
         if result:
             t, si, group = result
@@ -402,6 +435,8 @@ def optimize(
     }
     if plane_aware:
         plan["plane_aware"] = True
+    if margin_goal is not None:
+        plan["margin_goal"] = margin_goal
     return t, plan
 
 
@@ -437,6 +472,8 @@ def review(before, after, plan, z, series):
         "Invalid Pareto bounds",
     )
     result = transition_check.review(before, after, plan, z, series, coordinated=True)
+    if "margin_goal" in plan:
+        require(not margin_failures(before, after, plan["margin_goal"]), "Ground margin regression")
     defs = {d["name"]: d for d in before.diff_pairs}
     initial = si = run_si(before)
     choices = transition_balance.available(before, set())

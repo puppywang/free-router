@@ -826,6 +826,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--verify", action="store_true")
     p.add_argument("--plane-aware", action="store_true", help="constrain nearby antipads against the stitch raster")
+    p.add_argument("--margin-goal", type=float, help="keep every ground via at or above min(its margin, goal) mil")
     p.set_defaults(fn=parallel_job.run, pareto_fit=True)
 
     p = sub.add_parser("joint-fit", help="co-optimize neighboring differential pairs sharing a return via")

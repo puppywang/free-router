@@ -20,13 +20,15 @@ class TestRules(unittest.TestCase):
         self.assertFalse(fit_ground.returns_ok(old, {("A", (0, 0)): 30.0}, 60))
 
     def test_improvement_needs_one_gain_and_no_loss(self):
-        base = dict(vias=10, minimum_margin_mil=0.1, below_goal=3, worst_return_mil=80.0)
+        base = dict(vias=10, minimum_margin_mil=0.1, below_goal=3, worst_return_mil=80.0, margin_deficit_mil=7.0)
         self.assertFalse(fit_ground._improved(base, base))
         self.assertTrue(fit_ground._improved(base, {**base, "minimum_margin_mil": 1.0}))
         self.assertTrue(fit_ground._improved(base, {**base, "vias": 9}))
         self.assertTrue(fit_ground._improved(base, {**base, "worst_return_mil": 70.0, "vias": 12}))
         self.assertFalse(fit_ground._improved(base, {**base, "vias": 9, "minimum_margin_mil": 0.0}))
         self.assertFalse(fit_ground._improved(base, {**base, "worst_return_mil": 70.0, "below_goal": 4}))
+        self.assertTrue(fit_ground._improved(base, {**base, "margin_deficit_mil": 6.0}))
+        self.assertFalse(fit_ground._improved(base, {**base, "vias": 9, "margin_deficit_mil": 7.5}))
 
     def test_replay_rejects_a_stale_step(self):
         b = corridor()
@@ -41,6 +43,59 @@ class TestRules(unittest.TestCase):
             fit_ground.replay(b, plan)
         with self.assertRaisesRegex(ValueError, "Unknown"):
             fit_ground.replay(b, {"groups": [{"op": "shift"}]})
+
+
+class TestParetoFloor(unittest.TestCase):
+    def test_ground_margin_floor_is_per_via_and_capped_by_goal(self):
+        from free_router.pareto_fit import margin_failures
+
+        b = corridor()
+        b.source["plane_feedback"] = {"net": "GND", "clearance_mil": 9.1, "full_width": True}
+        b.vias = [Via("LANE+", 0, 0, 18, 8), Via("GND", 30, 0, 18, 8), Via("GND", 0, 60, 18, 8)]
+        # Margins: 30 - 18 - 9.1 = 2.9 and 60 - 18 - 9.1 = 32.9.
+        closer = replace(b, vias=[b.vias[0], replace(b.vias[1], x=29.5), b.vias[2]])
+        self.assertEqual(margin_failures(b, closer, 3.0), {1})
+        wider = replace(b, vias=[b.vias[0], b.vias[1], replace(b.vias[2], y=40)])
+        self.assertEqual(margin_failures(b, wider, 3.0), set())  # 12.9 still above the goal
+        squeezed = replace(b, vias=[b.vias[0], b.vias[1], replace(b.vias[2], y=29)])
+        self.assertEqual(margin_failures(b, squeezed, 3.0), {2})
+        signal = replace(b, vias=[replace(b.vias[0], x=1), b.vias[1], b.vias[2]])
+        self.assertEqual(margin_failures(b, signal, 3.0), {1})
+        self.assertEqual(margin_failures(b, closer, None), set())
+        self.assertEqual(margin_failures(b, replace(b, vias=b.vias[:2]), 3.0), {1})
+
+
+class TestTightenCopy(unittest.TestCase):
+    def test_only_return_limit_and_ground_fanout_may_differ(self):
+        import tempfile
+
+        from bench.tighten_returns import _read, _write, accept_copy
+
+        floor = {
+            "notes": ["50 × 50 mm"],
+            "analysis": {"decap_owner": {}},
+            "net_rules": {"GND": {"width": 10, "ground_fanout": {"terminal_widths": {"C1.1": 20}}}, "S": {"width": 5}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, routed = root / "src", root / "routed"
+            src.mkdir(), routed.mkdir()
+            _write(src / "floorplan.json", floor)
+            ok = json.loads(json.dumps(floor))
+            ok["analysis"]["si_return_via_mil"] = 60.0
+            ok["net_rules"]["GND"]["ground_fanout"] = {"terminal_widths": {}}
+            _write(routed / "floorplan.json", ok)
+            (routed / "tracks.json").write_text("{}", encoding="utf-8")
+            (routed / "report.json").write_text("{}", encoding="utf-8")
+            out = accept_copy(src, routed, root / "a")
+            self.assertEqual(_read(out / "floorplan.json"), floor)
+            self.assertTrue((out / "tracks.json").is_file())
+            self.assertFalse((out / "report.json").exists())
+            for key, value in (("net_rules", {**ok["net_rules"], "S": {"width": 6}}), ("diff_pairs", [])):
+                bad = {**ok, key: value}
+                _write(routed / "floorplan.json", bad)
+                with self.assertRaisesRegex(ValueError, "Unexpected"):
+                    accept_copy(src, routed, root / f"b-{key}")
 
 
 ROOT = Path(__file__).resolve().parents[1] / "runs"

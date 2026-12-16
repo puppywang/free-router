@@ -4,6 +4,8 @@
 
 **立创 EDA 的 VL822 PCB2_2 已保存并重新读回。** 55 × 55 mm，104 网全通，原生 DRC 为 0，线上保留 192 个 18/8 mil 过孔。按实际 9.1 mil 避空优化后，离线候选使用 13 个 15/7 mil 孔，地孔外圈完整覆盖从 75 个增加到 87 个。小孔候选尚未写入在线工程。[交互对照](file:///E:/HomeProject/free-router/runs/live-20261214/main.html#g191) · [在线复核](file:///E:/HomeProject/free-router/runs/live-20261214/saved/summary.json) · [版本区别、层叠记录和复跑方法](file:///E:/HomeProject/free-router/docs/editor-planes.md)
 
+新增 `bench/tighten_returns.py`，并给 `pareto-fit` 增加 `--margin-goal`。拥有最远回流的差分对会在更严的回流上限下拆掉重布，路由器同时重新放置换层和地孔。VL822 的最远回流从 73.9 mil 降到 60.9 mil，优于线上版本的 61.3 mil。最小地孔余量保持 1.692 mil，各差分对长度差不变，冻结 DRC 为零。[做法与结果](docs/joint-returns.md)
+
 新增 `fit-ground`。只调整地孔，同时优化避空余量、回流距离和过孔数，三项均不变差。在 VL822 最终离线版上，最小地孔余量从 0.103 mil 提高到 1.692 mil，最远回流从 79.3 mil 降到 73.9 mil。信号铜线不动，冻结 DRC 为零。[算法、结果与复跑](docs/ground-fit.md)
 
 新增 `pareto-fit`。在 55 × 55 mm 六层 VL822 上，工具联动差分走线、信号过孔和地孔，104 网全通。相对上轮综合版，5 对换层差分线的 138 项比较中，49 项改善、89 项持平、0 项退步。标称间距平行段合计增加 1.1872 mm。整板最大换层累计差保持 0.6461 mm，地孔额外栅格余量不足从 3 处减至 1 处。另保留 0.6402 mm 的低峰值分支。[交互复核](file:///E:/HomeProject/free-router/runs/pareto-20261214/main.html#DP8) · [两版取舍](file:///E:/HomeProject/free-router/runs/pareto-20261214/branches.html#DP17) · [综合版铜线](file:///E:/HomeProject/free-router/runs/pareto-20261214/auto/guard/tracks.json) · [算法、验收与复跑](file:///E:/HomeProject/free-router/docs/pareto-fit.md)

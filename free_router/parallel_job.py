@@ -206,6 +206,7 @@ def run(args):
         result, plan = pareto_fit.optimize(
             before, z, series, reach=args.reach, budget=args.budget, locked=locked,
             plane_aware=getattr(args, "plane_aware", False),
+            margin_goal=getattr(args, "margin_goal", None),
         )
         review_job = pareto_fit.review
         schema = "pareto-fit/v1"

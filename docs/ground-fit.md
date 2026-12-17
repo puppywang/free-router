@@ -68,7 +68,7 @@
 - **60 mil 回流目标**：$1N5412（73.9 mil）、$1N5409（66.7 mil）和 $1N5458（60.9 mil）的换层点 60 mil 内没有合法地孔位置，只靠地孔无法达标，需要同时重排该区域的信号线。
 - 以上数据均为离线结果。立创原生重铺铜、DRC、阻抗和眼图仍待验证。
 
-后续的联合局部重排把最远回流进一步降到 60.9 mil，见 [joint-returns.md](joint-returns.md)。
+后续的联合局部重排把最远回流进一步降到 56.1 mil，见 [joint-returns.md](joint-returns.md)。再往后，搬入线上的单层 DP14 并精简地孔，使过孔、余量、回流三项同时达标，见 [pair-transplant.md](pair-transplant.md)。
 
 ## 四、复现
 

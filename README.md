@@ -4,7 +4,9 @@
 
 **立创 EDA 的 VL822 PCB2_2 已保存并重新读回。** 55 × 55 mm，104 网全通，原生 DRC 为 0，线上保留 192 个 18/8 mil 过孔。按实际 9.1 mil 避空优化后，离线候选使用 13 个 15/7 mil 孔，地孔外圈完整覆盖从 75 个增加到 87 个。小孔候选尚未写入在线工程。[交互对照](file:///E:/HomeProject/free-router/runs/live-20261214/main.html#g191) · [在线复核](file:///E:/HomeProject/free-router/runs/live-20261214/saved/summary.json) · [版本区别、层叠记录和复跑方法](file:///E:/HomeProject/free-router/docs/editor-planes.md)
 
-新增 `bench/tighten_returns.py`，并给 `pareto-fit` 增加 `--margin-goal`。拥有最远回流的差分对会在更严的回流上限下拆掉重布，路由器同时重新放置换层和地孔。VL822 的最远回流从 73.9 mil 降到 60.9 mil，优于线上版本的 61.3 mil。最小地孔余量保持 1.692 mil，各差分对长度差不变，冻结 DRC 为零。[做法与结果](docs/joint-returns.md)
+新增 `bench/tighten_returns.py`，并给 `pareto-fit` 增加 `--margin-goal`。拥有最远回流的差分对会在更严的回流上限下拆掉重布，路由器同时重新放置换层和地孔。这对单独布不通时，脚本根据失败报告中的阻挡统计，把相邻差分对和白名单内的低速线一起放开。VL822 的最远回流从 73.9 mil 降到 56.1 mil，比线上版本的 61.3 mil 短 5.2 mil。最小地孔余量保持 1.692 mil，各差分对长度和长度差不变，冻结 DRC 为零。[做法与结果](docs/joint-returns.md)
+
+新增 `bench/transplant_pairs.py`：从供体布局（例如线上读回）搬入换层更少的差分对，再重布被挤开的铜线。`fit-ground --prune` 改为先删余量不足的地孔。VL822 搬入线上的单层 DP14 并重布 DP17 后，过孔 186 个（线上 192），最小地孔余量 3.022 mil（目标 3），最远回流 55.3 mil（线上 61.3），三项同时达标，冻结 DRC 为零。[做法与结果](docs/pair-transplant.md)
 
 新增 `fit-ground`。只调整地孔，同时优化避空余量、回流距离和过孔数，三项均不变差。在 VL822 最终离线版上，最小地孔余量从 0.103 mil 提高到 1.692 mil，最远回流从 79.3 mil 降到 73.9 mil。信号铜线不动，冻结 DRC 为零。[算法、结果与复跑](docs/ground-fit.md)
 

@@ -1,26 +1,44 @@
 # VL822 · 地孔与相邻差分线的联合局部重排
 
-**最远回流从 73.9 mil 降到 60.9 mil，已优于线上版本的 61.3 mil。** 本轮先在 `fit-ground` 结果上拆掉 DP14 并重布：把 SI 回流上限收紧到 60 mil，路由器同时决定换层位置和补孔。随后 `fit-ground` 放宽新地孔的余量，带地孔余量下限的 `pareto-fit` 再做一次联合微调。最小地孔余量保持 1.692 mil，各差分对的长度差均未变化，三种冻结 Freerouting DRC 零违规、零未连，复跑结果一致。
+> 后续：[pair-transplant.md](pair-transplant.md) 改用线上的单层 DP14 并重布 DP17。过孔降到 186 个，最小地孔余量 3.022 mil，最远回流 55.3 mil，三项同时达标。
+
+**最远回流已从 73.9 mil 降到 56.1 mil，比线上版本的 61.3 mil 短 5.2 mil。** 分两轮完成：
+
+1. **DP14 轮（12-16）**：拆掉 DP14，把 SI 回流上限收紧到 60 mil 后重布，由路由器同时决定换层位置和补孔。最远回流降到 60.9 mil，剩下的瓶颈是 DP19。
+2. **DP19 轮（12-17）**：DP19 单独重布不通。根据失败报告里的阻挡统计，`tighten_returns` 自动把相邻的 DP20（HSD0）和低速使能线 USBPE4 一起放开。路由器把 DP20 的换层孔对东移 8 mil，再给 USBPE4 绕一小段，空出位置补 1 个地孔。DP19 两处回流从 60.9、55.2 mil 降到 49.1、46.6 mil，**DP19 自身铜线一根未动**。
+
+DP19 轮中各差分对的长度和长度差都不变。DP14 轮只让 DP14 加长了 0.065 mm。两轮下来，全板点对点最大长度差保持 0.10226 mm，最小地孔余量保持 1.692 mil。三种冻结 Freerouting DRC 都是零违规、零未连，`--verify` 复跑结果一致。
 
 ## 一、结果
 
-| 指标 | 线上读回 | 上轮最终 return80 | `fit-ground` 补孔版 | DP14 收紧重布并补孔 | **最终版** |
+| 指标 | 线上读回 | 上轮最终 return80 | `fit-ground` 补孔版 | DP14 轮 | **DP19 轮（最终版）** |
 |---|---:|---:|---:|---:|---:|
-| 过孔，均为 18/8 mil | 192 | 195 | 199 | 200 | 200 |
+| 过孔，均为 18/8 mil | 192 | 195 | 199 | 200 | 201 |
 | 最小地孔余量，mil | −3.048 | 0.103 | 1.692 | 1.692 | **1.692** |
-| 余量低于 3 mil 的地孔 | — | 9 | 2 | 3 | 3 |
-| 低于 3 mil 的余量缺口合计，mil | — | 17.50 | 2.29 | 2.81 | 2.81 |
-| 最远回流，mil | 61.3 | 79.3 | 73.9 | 60.9 | **60.9** |
-| 26 处回流距离之和，mil | — | 1163.9 | 1106.4 | 1050.2 | **1047.3** |
+| 余量低于 3 mil 的地孔 | — | 9 | 2 | 3 | **2** |
+| 低于 3 mil 的余量缺口合计，mil | — | 17.50 | 2.29 | 2.81 | **1.83** |
+| 最远回流，mil | 61.3 | 79.3 | 73.9 | 60.9 | **56.1** |
+| 26 处回流距离之和，mil | — | 1163.9 | 1106.4 | 1047.3 | **1038.6** |
 | 差分线到无关过孔避空最小余量，mil | −2.900 | 3.472 | 3.472 | 3.472 | **3.472** |
 | 点对点差分最大长度差，mm | — | 0.10226 | 0.10226 | 0.10226 | **0.10226** |
-| 走线总长，mm | 1955.70 | 1953.83 | 1953.80 | 1953.87 | 1953.87 |
+| 走线总长，mm | 1955.70 | 1953.83 | 1953.80 | 1953.87 | 1954.25 |
 
-DP14 重布后的总长从 52.772 mm 增加到 52.837 mm。长度差保持 0.02621 mm，换层对称。DP14 共 4 处回流，从 73.9、66.7、57.0、55.0 mil 变为 56.1、55.9、52.8、29.6 mil。现在最远的回流在 DP19 的 $1N5458，为 60.9 mil。
+**DP19 轮**的改动只在 DP19 换层区附近：
 
-新增的 1 个地孔由路由器放在 60 mil 回流半径内，起始余量为 2.162 mil。`fit-ground` 在不让回流超出 60 mil 的条件下，把它移到 2.479 mil。这个孔使余量低于 3 mil 的地孔增加一个，但仍高于全板最小值 1.692 mil。
+| 对象 | 改动 | 影响 |
+|---|---|---|
+| DP19（$1N5458/$1N5455） | 无 | 回流 60.9 → 49.1 mil，55.2 → 46.6 mil；长度 34.527 mm、长度差 0 均不变 |
+| DP20（HSD0，USB2 高速） | 靠 VL822 一端的换层孔对整体东移 8 mil，每条腿替换 4 段线 | 长度 73.512 mm 不变；表层和贯穿两条分支的长度差仍为 0.219、0.915 mm，限值 1.27 mm。回流 HSD0+ 46.8 → 51.5 mil、HSD0− 29.1 → 36.2 mil，均低于新的全板最大值 |
+| USBPE4（端口电源使能，低速） | 在 Inner2 上局部绕开，过孔不变 | 长度 19.33 → 19.71 mm |
+| USBOC4（过流检测，低速） | 一同放开，重布后与原线完全相同 | 无 |
+| 新地孔 | (785.3, 1255.9) | 余量 19.5 mil |
+| 扇出孔 134（792.4, 1115.7） | 无 | HSD0− 的孔移走后，余量从 2.022 mil 变为 9.098 mil |
 
-最终版：[铜线](../runs/tighten-20261216/final/tracks.json)，SHA-256 为 `c855de2a676cb95db060248c306912619a3524e8fd1e88f0e2ad4a1685f0710a`；[验证记录](../runs/tighten-20261216/final/report.json)；[逐轮记录](../runs/tighten-20261216/report.json)。
+`pareto-fit` 随后带余量下限再微调一次。它把 DP14 的 3 个信号孔和 1 个地孔各移动不超过 5 mil，回流总和从 1038.7 mil 降到 1038.6 mil。现在最远的回流是 DP14 的 $1N5412，为 56.1 mil；其后依次是 $1N5409 55.9 mil、DP6 的 $1N5348 55.3 mil。
+
+最终版：[铜线](../runs/dp19-returns-20261216/final/tracks.json)，SHA-256 为 `fa17d2f3bd42263d57131bffaabbaee13b2e479da65cb01e8d04f68261be1954`；[验证记录](../runs/dp19-returns-20261216/final/report.json)；[逐轮记录](../runs/dp19-returns-20261216/tighten/report.json)。
+
+DP14 轮的结果：DP14 重布并由 `fit-ground` 放宽新地孔后，回流总和为 1050.2 mil；`pareto-fit` 微调后为 1047.3 mil。DP14 的总长从 52.772 mm 增加到 52.837 mm，长度差保持 0.02621 mm，换层对称。它的 4 处回流从 73.9、66.7、57.0、55.0 mil 变为 56.1、55.9、52.8、29.6 mil。新增地孔的起始余量为 2.162 mil，`fit-ground` 在不让回流超过 60 mil 的条件下把它移到 2.479 mil。[铜线](../runs/tighten-20261216/final/tracks.json)的 SHA-256 为 `c855de2a676cb95db060248c306912619a3524e8fd1e88f0e2ad4a1685f0710a`，另有[逐轮记录](../runs/tighten-20261216/report.json)。
 
 ## 二、做法
 
@@ -65,11 +83,44 @@ DP14 重布后的总长从 52.772 mm 增加到 52.837 mm。长度差保持 0.026
 
 新增的指标是低于目标余量的缺口合计。只把某个孔的余量从 2.16 mil 改善到 2.48 mil 时，原有的三项指标都不变；现在缺口减少也算作改善，并且缺口不允许增加。三份 `fit-ground` 结果已在 `runs/ground-fit-20261216/v2-*` 下按新格式重新生成，铜线与旧版逐字节一致。
 
+### 5. 按失败报告放开相邻差分对和低速线：DP19 有效
+
+DP19 两个换层孔周围 61 mil 内没有任何合法的地孔位置。去掉 USBPE4 再扫描一遍，结果仍然一样：DP19 底层两条线之间、到 HSD0 底层线之间的空隙，都容纳不下 18 mil 地孔加 6.05 mil 间距。因此必须挪动相邻的铜。
+
+`route-pairs` 失败时会在报告里记录每次搜索的阻挡对象及命中次数。DP19 单独重布失败的报告中，阻挡最多的依次是 SSRX0−（DP17，1341 次）、HSD0+（DP20，758 次）、晶振焊盘 X1.1 和 HSD0−。`route-pairs` 自带的放开机制只放开了 DP15，对这里没有帮助。
+
+`tighten_returns` 现在会读这份报告，自动生成放开方案：
+
+1. 把阻挡统计中的网络映射到差分对，按命中次数合计排序，排除本对；
+2. 单端网络只有同时出现在阻挡统计和 `--movable-nets` 白名单中时才会放开，晶振 USS_XI/USS_XO 这类网络因此不会被挪动；
+3. 依次尝试“本对加白名单网络”，再尝试“本对加第 1、2、3 个阻挡对”（数量由 `--neighbours` 控制）；
+4. 一旦某个方案让最远回流变短，且最小地孔余量不变小，就采用它。另外，任何一对被放开的差分对长度增加超过 `--max-growth-mm`（默认 1 mm）时，这个方案直接作废。
+
+DP19 轮的实际尝试过程如下，目标均为 56 mil：
+
+| 放开对象 | 结果 |
+|---|---|
+| DP19 | 布不通，阻挡统计如上 |
+| DP19 + USBPE4、USBOC4 | 布不通 |
+| DP19 + DP17 + 低速线 | 布不通 |
+| **DP19 + DP20 + 低速线** | **布通，最远回流降到 56.1 mil，采用** |
+| 第 2 轮：DP14 + DP20 + 低速线 | 布通，最远回流降到 55.3 mil。但 DP20 加长 6.35 mm，DP14 加长 2.24 mm，并多出 3 个过孔，因增长超限作废 |
+| 第 2 轮：DP14 + DP11 + 低速线 | 布不通，流程停止 |
+
+人工对照试验：
+
+- DP19 + DP20 不放开 USBPE4 时布不通，说明这条低速线是必须的；
+- 回流上限设为 60 mil 和 56 mil 时得到完全相同的铜线；
+- 设为 50 mil 时，路由器先后放开 DP14、DP11，717 s 后仍布不通。
+
+自动流程连跑两次，第 1 轮的铜线逐字节相同。
+
 ## 三、仍未解决
 
-- **DP19 的 $1N5458，60.9 mil**：收紧到 60 mil 后无法单独重布。要继续缩短，需要同时放开 DP17，或者调整周围器件的位置。
-- **地孔 140，1.692 mil**：被 SMD 焊盘围住。**扇出孔 134，2.022 mil**：受原来的出线方向限制。
-- **新地孔，2.479 mil**：处在 DP14 收紧后的回流半径内，移动空间有限。
+- **最远回流 56.1 mil**：现在由 DP14 的 $1N5412 决定。它与 $1N5409 的 55.9 mil、DP6 的 $1N5348 的 55.3 mil 很接近，要继续降低需要同时处理这三处。DP14 在 56 mil 下只能连同 DP20 布通，但两对都会明显加长，已被增长限制排除。
+- **地孔 140，1.692 mil**：被 SMD 焊盘围住。
+- **DP14 轮新增的地孔，2.479 mil**：处在 DP14 收紧后的回流半径内，移动空间有限。
+- **DP20 回流变长**：HSD0+ 从 46.8 mil 变为 51.5 mil，HSD0− 从 29.1 mil 变为 36.2 mil。它们仍低于全板最大值，HSD0 又是 USB2 480 Mbps，影响小于 USB3 对。
 - 以上都是离线结果。立创原生重铺铜、DRC、阻抗和眼图仍待验证。
 
 ## 四、复现
@@ -99,3 +150,28 @@ if ($LASTEXITCODE -ne 0) { throw 'Pareto fit failed' }
 python -B -m free_router pareto-fit @s --verify
 if ($LASTEXITCODE -ne 0) { throw 'Pareto replay failed' }
 ```
+
+以上命令复现 DP14 轮，旧版脚本在第 2 轮 DP19 处停止。当前脚本默认 `--neighbours 3`，若只想复现 DP14 轮，加 `--neighbours 0`。
+
+DP19 轮的输入是 DP14 轮的最终版。沿用上面的变量：
+
+```powershell
+$root = "runs/dp19-returns-$(Get-Date -Format yyyyMMdd-HHmmss)"
+$slow = 1..4 | ForEach-Object { "USBPE$_"; "USBOC$_" }
+python -B -m bench.tighten_returns --work runs/tighten-20261216/final --target 56 --rounds 2 --timeout 1500 `
+    --neighbours 3 --movable-nets @slow `
+    --layer-z $z --channels $ch --check-clearance $jar $prep --out "$root/tighten" `
+    --route-args --reference-gap 12.5 --octagonal-reference --via-size 18 8 --budget 120000 `
+    --supply-array 4 --placement-limit 0 --relief-limit 5 --backtracks 0
+if ($LASTEXITCODE -ne 0) { throw 'Tighten failed' }
+
+$r = (Get-Content "$root/tighten/report.json" -Raw -Encoding utf8 | ConvertFrom-Json).result
+$s = @('--work', $r, '--layer-z', $z, '--channels', $ch, '--reference-gap', '12.5',
+       '--plane-aware', '--margin-goal', '3', '--check-clearance', $jar, $prep, '--out', "$root/final")
+python -B -m free_router pareto-fit @s
+if ($LASTEXITCODE -ne 0) { throw 'Pareto fit failed' }
+python -B -m free_router pareto-fit @s --verify
+if ($LASTEXITCODE -ne 0) { throw 'Pareto replay failed' }
+```
+
+`--route-args` 会吞掉其后的所有参数，因此必须放在最后。整个过程约 30 分钟，大部分时间花在第 2 轮那些布不通的尝试上。

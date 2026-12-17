@@ -313,8 +313,13 @@ def _excess(returns, target):
     return sum(max(0.0, r - target) for r in returns.values())
 
 
-def _prune(board, cfg, base, target, allowed, stats):
-    """Drop the isolated stitch whose removal changes the returns least."""
+def _prune(board, cfg, base, target, allowed, stats, goal=0.0):
+    """Drop one isolated stitch: a thin one first, then the one changing the returns least.
+
+    Removing a stitch below the margin goal also raises the margin objectives,
+    and pruning cheaper stitches first can make a thin one indispensable.
+    """
+    m = margins(board, cfg)
     best = None
     for i in sorted(allowed):
         trial = replace(board, vias=board.vias[:i] + board.vias[i + 1 :])
@@ -322,7 +327,7 @@ def _prune(board, cfg, base, target, allowed, stats):
         new = _accept(trial, cfg, base, target)
         if new is None:
             continue
-        cost = sum(new.values()) - sum(base.values())
+        cost = (m[i] >= goal - 1e-7, sum(new.values()) - sum(base.values()))
         if best is None or cost < best[0]:
             best = cost, i, trial, new
     if best is None:
@@ -402,7 +407,7 @@ def optimize(board, *, goal=3.0, target=None, reach=16.0, max_add=4, prune=False
         touched = {(g["after"]["x"], g["after"]["y"]) for g in plan["groups"] if "after" in g}
         while True:
             free = {i for i in isolated(current, net) if (current.vias[i].x, current.vias[i].y) not in touched}
-            step = _prune(current, cfg, base, limit, free, stats)
+            step = _prune(current, cfg, base, limit, free, stats, goal)
             if step is None:
                 break
             current, base, row = step

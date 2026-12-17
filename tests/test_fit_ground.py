@@ -98,6 +98,75 @@ class TestTightenCopy(unittest.TestCase):
                     accept_copy(src, routed, root / f"b-{key}")
 
 
+class TestTightenRelease(unittest.TestCase):
+    """Release plans come from the owner's own failed searches; only allowed nets move."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+
+        pairs = [("A", "a+", "a-"), ("B", "b+", "b-"), ("C", "c+", "c-"), ("D", "d+", "d-")]
+        self.board = SimpleNamespace(diff_pairs=[{"name": n, "p": p, "n": m} for n, p, m in pairs])
+        owner = {
+            "name": "A",
+            "obstacles": [["b-", 300], ["X1.1", 500], ["clk", 280]],
+            "channel_obstacles": [["pe@1,2", 7], ["c+@3,4", 40]],
+            "routing_obstacles": {"b+": 90, "c-": 400, "pe": 150, "GND": 700, "a+": 9},
+        }
+        other = {"name": "B", "obstacles": [["d+", 5000], ["pe", 9000]]}
+        self.report = {"attempts": [{"searches": [owner, other]}, {"searches": [dict(owner, obstacles=[])]}]}
+
+    def test_ranks_neighbours_and_allowed_nets(self):
+        from bench.tighten_returns import blockers
+
+        pairs, nets = blockers(self.report, self.board, "A", {"pe"})
+        # B: 300 + 90 + 90, C: 40 + 400 + 40 + 400; D only blocked B's search.
+        self.assertEqual(pairs, ["C", "B"])
+        self.assertEqual(nets, ["pe"])
+        self.assertEqual(blockers(self.report, self.board, "A")[1], [])
+
+    def test_plans_try_nets_then_each_neighbour(self):
+        from bench.tighten_returns import attempts_after
+
+        self.assertEqual(
+            attempts_after(self.report, self.board, "A", 1, {"pe"}), [(["A"], ["pe"]), (["A", "C"], ["pe"])]
+        )
+        self.assertEqual(attempts_after(self.report, self.board, "A", 3, set()), [(["A", "C"], []), (["A", "B"], [])])
+        self.assertEqual(attempts_after({}, self.board, "A", 3, {"pe"}), [])
+
+
+class TestTransplant(unittest.TestCase):
+    """Donor pairs replace ours; stitches drop by centre; vias take the calibrated size."""
+
+    def test_merge(self):
+        from bench.transplant_pairs import merge
+
+        ours = {
+            "lines": [["A", 1, 0, 0, 10, 0, 5], ["P", 2, 0, 0, 0, 10, 5]],
+            "vias": [["P", 0, 10, 18.0, 8.0], ["GND", 5.0, 5.0, 18.0, 8.0], ["GND", 9.0, 9.0, 18.0, 8.0]],
+            "arcs": [],
+        }
+        donor = {"lines": [["P", 1, 0, 0, 20, 0, 5], ["A", 1, 1, 1, 2, 2, 5]],
+                 "vias": [["P", 20, 0, 15.0, 7.0]], "arcs": []}
+        out = merge(ours, donor, {"P"}, [(5.02, 4.98)], [18.0, 8.0])
+        self.assertEqual(out["lines"], [["A", 1, 0, 0, 10, 0, 5], ["P", 1, 0, 0, 20, 0, 5]])
+        self.assertEqual(out["vias"], [["GND", 9.0, 9.0, 18.0, 8.0], ["P", 20, 0, 18.0, 8.0]])
+        with self.assertRaisesRegex(ValueError, "stitches to drop"):
+            merge(ours, donor, {"P"}, [(7.0, 7.0)], [18.0, 8.0])
+
+    def test_pad_offsets(self):
+        from types import SimpleNamespace as N
+
+        from bench.transplant_pairs import pad_offsets
+
+        pad = lambda c, n, net, x, y: N(comp=c, num=n, net=net, x=x, y=y)
+        ours = N(pads=[pad("U1", "1", "P", 0, 0), pad("C1", "1", "P", 10, 0), pad("R1", "1", "Q", 0, 0)])
+        donor = N(pads=[pad("U1", "1", "P", 0.1, 0), pad("C1", "1", "P", 10, -0.05), pad("R1", "1", "Q", 50, 0)])
+        self.assertAlmostEqual(pad_offsets(ours, donor, {"P"}), 0.1)
+        donor.pads.append(pad("C2", "1", "P", 0, 0))
+        with self.assertRaisesRegex(ValueError, "Donor pads differ"):
+            pad_offsets(ours, donor, {"P"})
+
+
 ROOT = Path(__file__).resolve().parents[1] / "runs"
 WORK = ROOT / "feedback-20261214/return80"
 Z = ROOT / "usb3-hub-mini-live-20261211/verified-55-six/p4-3313-z.json"
